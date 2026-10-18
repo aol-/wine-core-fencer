@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Automatically pins Quake Live's main render thread to Favored Turbo Core 0,
+# wineserver to Favored Turbo Core 1, and worker threads to Cores 2-7.
+
+apply_affinity() {
+    local ql_pid="$1"
+    local ws_pid="$2"
+
+    # Pin main Quake Live render/input thread (TID == PID) to Core 0 (5.0 GHz Favored Core)
+    taskset -p -c 0 "$ql_pid" >/dev/null 2>&1 || true
+
+    # Pin all secondary Quake Live worker/audio/CEF threads to Cores 2-7
+    for task_dir in "/proc/$ql_pid/task/"*; do
+        local tid
+        tid=$(basename "$task_dir")
+        if [[ "$tid" != "$ql_pid" ]]; then
+            taskset -p -c 2-7 "$tid" >/dev/null 2>&1 || true
+        fi
+    done
+
+    # Pin wineserver to Core 1 (5.0 GHz Favored Core)
+    if [[ -n "$ws_pid" ]]; then
+        taskset -p -c 1 "$ws_pid" >/dev/null 2>&1 || true
+    fi
+
+    # Elevate CPU scheduling priority if permitted (@gamemode nice -10)
+    renice -n -10 -p "$ql_pid" $ws_pid >/dev/null 2>&1 || true
+}
+
+while true; do
+    ql_pid=$(pgrep -f "quakelive_steam.exe" | grep -v -E "^($(pgrep -f "proton|reaper|srt-bwrap|pv-adverb|steam.exe" | paste -sd'|' -))$" | head -n 1)
+    # Specifically match the Wine process whose comm is quakelive_steam
+    ql_pid=$(ps -eo pid,comm | awk '$2 == "quakelive_steam" {print $1; exit}')
+    if [[ -n "$ql_pid" ]]; then
+        ws_pid=$(ps -eo pid,comm | awk '$2 == "wineserver" {print $1; exit}')
+        apply_affinity "$ql_pid" "$ws_pid"
+        sleep 5
+    else
+        sleep 3
+    fi
+done
