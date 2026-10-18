@@ -6,29 +6,38 @@ apply_affinity() {
     local ql_pid="$1"
     local ws_pid="$2"
 
-    # Pin main Quake Live render/input thread (TID == PID) to Core 0 (5.0 GHz Favored Core)
-    taskset -p -c 0 "$ql_pid" >/dev/null 2>&1 || true
+    # Pin main Quake Live render/input thread (TID == PID) to Core 2
+    # (Avoids CPU 0 which handles all NVIDIA GPU and xhci USB hardware interrupts!)
+    taskset -p -c 2 "$ql_pid" >/dev/null 2>&1 || true
 
-    # Pin all secondary Quake Live worker/audio/CEF threads to Cores 2-7
+    # Pin all secondary Quake Live worker/audio/CEF threads to Cores 4-7
     for task_dir in "/proc/$ql_pid/task/"*; do
         local tid
         tid=$(basename "$task_dir")
         if [[ "$tid" != "$ql_pid" ]]; then
-            taskset -p -c 2-7 "$tid" >/dev/null 2>&1 || true
+            taskset -p -c 4-7 "$tid" >/dev/null 2>&1 || true
         fi
     done
 
-    # Pin wineserver to Core 1 (5.0 GHz Favored Core)
+    # Pin wineserver to Core 1
     if [[ -n "$ws_pid" ]]; then
         taskset -p -c 1 "$ws_pid" >/dev/null 2>&1 || true
     fi
+
+    # Keep background apps, Steam Video Encoder (CGameStreamVideo), Wine helpers, and Real-Time PipeWire threads
+    # off Physical Cores 1 & 2 (CPUs 1,2,9,10) so neither Hyper-Threading siblings (CPU 9 & CPU 10)
+    # nor Steam's 3-second IDR video chunk flushes preempt Quake Live!
+    for bg_pid in $(pgrep -fi "chrome|brave|steam|discord|plex|pipewire|wireplumber|Xwayland|gnome-shell|winedevice|svchost|tabtip|awesomium|explorer" 2>/dev/null); do
+        if [[ "$bg_pid" != "$ql_pid" && "$bg_pid" != "$ws_pid" ]]; then
+            taskset -a -p -c 0,3-8,11-15 "$bg_pid" >/dev/null 2>&1 || true
+        fi
+    done
 
     # Elevate CPU scheduling priority if permitted (@gamemode nice -10)
     renice -n -10 -p "$ql_pid" $ws_pid >/dev/null 2>&1 || true
 }
 
 while true; do
-    ql_pid=$(pgrep -f "quakelive_steam.exe" | grep -v -E "^($(pgrep -f "proton|reaper|srt-bwrap|pv-adverb|steam.exe" | paste -sd'|' -))$" | head -n 1)
     # Specifically match the Wine process whose comm is quakelive_steam
     ql_pid=$(ps -eo pid,comm | awk '$2 == "quakelive_steam" {print $1; exit}')
     if [[ -n "$ql_pid" ]]; then
@@ -36,6 +45,10 @@ while true; do
         apply_affinity "$ql_pid" "$ws_pid"
         sleep 5
     else
+        rep_cfg="$HOME/.local/share/Steam/steamapps/common/Quake Live/YOUR_STEAM_ID/baseq3/repconfig.cfg"
+        if [[ -f "$rep_cfg" ]]; then
+            sed -i 's/seta cg_autoAction "3"/seta cg_autoAction "0"/g; s/seta cg_nopredict "1"/seta cg_nopredict "0"/g' "$rep_cfg" 2>/dev/null || true
+        fi
         sleep 3
     fi
 done
