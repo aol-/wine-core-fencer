@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Automatically pins Quake Live's main render thread to Favored Turbo Core 0,
-# wineserver to Favored Turbo Core 1, and worker threads to Cores 2-7.
+# Automatically pins Quake Live's main render thread to Core 2,
+# wineserver to Core 1, worker threads to Cores 4-7, fences background
+# processes off Physical Cores 1 & 2, and enforces performance CPU state.
 
 apply_affinity() {
     local ql_pid="$1"
     local ws_pid="$2"
+
+    # Ensure CPU governor is set to performance while Quake Live is running
+    if grep -q "powersave" /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null; then
+        pkexec /usr/lib/gamemode/cpugovctl set performance >/dev/null 2>&1 || true
+    fi
 
     # Pin main Quake Live render/input thread (TID == PID) to Core 2
     # (Avoids CPU 0 which handles all NVIDIA GPU and xhci USB hardware interrupts!)
@@ -36,6 +42,9 @@ apply_affinity() {
     # Elevate CPU scheduling priority if permitted (@gamemode nice -10)
     renice -n -10 -p "$ql_pid" $ws_pid >/dev/null 2>&1 || true
 }
+
+# Set CPU governor to performance on session startup
+pkexec /usr/lib/gamemode/cpugovctl set performance >/dev/null 2>&1 || true
 
 while true; do
     # Specifically match the Wine process whose comm is quakelive_steam

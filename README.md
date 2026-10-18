@@ -1,1 +1,1 @@
-# Wine Core Fencer / Quake Live Optimizer v0.2.0
+# Wine Core Fencer / Quake Live Optimizer v1.0.0
