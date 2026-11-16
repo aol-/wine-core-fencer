@@ -1,0 +1,12 @@
+[Unit]
+Description=Wine Core Fencer (Low-Latency CPU Pinning & Background Fencing)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wine-core-fencer --game-comm quakelive_steam
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
