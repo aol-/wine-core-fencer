@@ -4,8 +4,8 @@ Latency-focused CPU affinity & thread-fencing daemon for Wine / Proton games (e.
 
 ## What It Does
 
-1. **Avoids Core 0 interrupts**: Reserves Physical Core 1 for `wineserver` and Physical Core 2 for the game's main render/input thread (`TID == PID`), leaving CPU 0 free for GPU and USB hardware interrupts.
-2. **Isolates Hyper-Threading siblings**: Fences background apps (`chrome`, `brave`, `steam`, `discord`, `pipewire`, `wireplumber`, `Xwayland`, `gnome-shell`, etc.) onto remaining CPUs outside the physical cores + SMT siblings used by the game and `wineserver`.
+1. **Dynamic `/proc/interrupts` IRQ avoidance**: Scores every physical core + SMT sibling pair against live GPU (`nvidia`/`amdgpu`), USB (`xhci_hcd`), NIC, and NVMe hardware interrupt counts, placing the game's main render/input thread (`TID == PID`) and `wineserver` on the quietest zero-IRQ physical cores rather than hardcoded CPU indices.
+2. **Isolates Hyper-Threading siblings**: Fences background apps (`chrome`, `brave`, `steam`, `discord`, `pipewire`, `wireplumber`, `Xwayland`, `gnome-shell`, `ffmpeg`, `steam-extract`, etc.) onto remaining CPUs outside the physical cores + SMT siblings used by the game and `wineserver`.
 3. **Worker thread spread**: Pins secondary game/CEF/audio threads onto separate cores.
 4. **Governor & priority**: Sets the `performance` CPU governor (via `gamemode/cpugovctl` if installed) and applies `-10` nice priority.
 

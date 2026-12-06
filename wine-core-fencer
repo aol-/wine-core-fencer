@@ -45,8 +45,42 @@ def _format_cpulist(cpus: list) -> str:
     return ",".join(ranges)
 
 
+IRQ_DEVICE_PATTERN = re.compile(
+    r"\b(nvidia|amdgpu|nouveau|i915|xe|xhci_hcd|ehci_hcd|enp\S*|eno\S*|eth\S*|wlan\S*|wlp\S*|igc|r8169|iwlwifi|nvme\S*)\b",
+    re.IGNORECASE,
+)
+
+
+def get_irq_counts_by_cpu() -> dict[int, int]:
+    """Sum hardware interrupt counts per CPU for GPU, USB, NIC, and NVMe devices from /proc/interrupts."""
+    counts: dict[int, int] = {}
+    try:
+        lines = Path("/proc/interrupts").read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return counts
+    if not lines:
+        return counts
+    cpu_cols: list[int] = []
+    for tok in lines[0].split():
+        if tok.startswith("CPU") and tok[3:].isdigit():
+            cpu_cols.append(int(tok[3:]))
+    if not cpu_cols:
+        return counts
+    for line in lines[1:]:
+        if not IRQ_DEVICE_PATTERN.search(line):
+            continue
+        parts = line.split()
+        if len(parts) < 1 + len(cpu_cols):
+            continue
+        for idx, cpu_id in enumerate(cpu_cols):
+            val_str = parts[1 + idx]
+            if val_str.isdigit():
+                counts[cpu_id] = counts.get(cpu_id, 0) + int(val_str)
+    return counts
+
+
 def detect_cpu_layout() -> dict:
-    """Builds optimal render, wineserver, worker, and background CPU masks from sysfs."""
+    """Builds optimal render, wineserver, worker, and background CPU masks from sysfs + /proc/interrupts."""
     phys_groups = {}
     all_cpus = []
     for sib_file in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list")):
@@ -66,28 +100,38 @@ def detect_cpu_layout() -> dict:
             "wine_core": str(min(1, n - 1)),
             "worker_cores": _format_cpulist(all_list[3:] or all_list),
             "bg_cpus": _format_cpulist([0] + all_list[3:]),
+            "irq_by_core": {},
         }
 
+    irq_counts = get_irq_counts_by_cpu()
     cores = [phys_groups[k] for k in sorted(phys_groups)]
-    n_cores = len(cores)
-    wine_group = cores[1] if n_cores >= 3 else cores[0]
-    render_group = cores[2] if n_cores >= 3 else cores[-1]
+    ranked = sorted(
+        cores,
+        key=lambda g: (sum(irq_counts.get(c, 0) for c in g), 1 if g[0] == 0 else 0, g[0]),
+    )
+    n_cores = len(ranked)
+    render_group = ranked[0]
+    wine_group = ranked[1] if n_cores >= 2 else ranked[0]
 
-    if n_cores >= 8:
-        worker_list = [g[0] for g in cores[4:8]]
+    if n_cores >= 6:
+        worker_list = [g[0] for g in ranked[2:4]]
     elif n_cores >= 4:
-        worker_list = [g[0] for g in cores[3:]]
+        worker_list = [ranked[2][0]]
     else:
         worker_list = [render_group[0]]
 
-    isolated_sibs = set(wine_group) | set(render_group)
+    isolated_sibs = set(render_group) | set(wine_group)
     bg_list = [c for c in sorted(set(all_cpus)) if c not in isolated_sibs] or sorted(set(all_cpus))
 
     return {
-        "wine_core": str(wine_group[0]),
         "render_core": str(render_group[0]),
+        "wine_core": str(wine_group[0]),
         "worker_cores": _format_cpulist(worker_list),
         "bg_cpus": _format_cpulist(bg_list),
+        "irq_by_core": {
+            f"core{g[0]}({','.join(map(str, g))})": sum(irq_counts.get(c, 0) for c in g)
+            for g in cores
+        },
     }
 
 
@@ -163,7 +207,7 @@ def main():
     parser.add_argument("--wine-core", default=default_layout["wine_core"], help="CPU core for wineserver")
     parser.add_argument("--worker-cores", default=default_layout["worker_cores"], help="CPU list for secondary game threads")
     parser.add_argument("--bg-cpus", default=default_layout["bg_cpus"], help="CPU list for fenced background processes")
-    parser.add_argument("--bg-pattern", default="chrome|brave|steam|discord|plex|pipewire|wireplumber|Xwayland|gnome-shell|winedevice|svchost|tabtip|awesomium|explorer")
+    parser.add_argument("--bg-pattern", default="chrome|brave|steam|discord|plex|pipewire|wireplumber|Xwayland|gnome-shell|winedevice|svchost|tabtip|awesomium|explorer|ffmpeg|steam-extract")
     parser.add_argument("--nice", type=int, default=-10, help="Renice priority when permitted (default: -10)")
     parser.add_argument("--no-governor", action="store_true", help="Do not switch cpufreq governor to performance")
     parser.add_argument("--clean-ql-cfg", action="store_true", help="Reset intrusive repconfig.cfg cvars when Quake Live is idle")
@@ -177,10 +221,10 @@ def main():
         "bg_cpus": args.bg_cpus,
     }
     if args.print_layout:
-        print(f"Detected/Active CPU layout: {layout}")
+        print(f"Detected/Active CPU layout: {layout}", flush=True)
         return
 
-    print(f"[*] Wine Core Fencer watching comm='{args.game_comm}' with layout {layout}")
+    print(f"[*] Wine Core Fencer watching comm='{args.game_comm}' with layout {layout}", flush=True)
     if not args.no_governor:
         ensure_performance_governor()
 
