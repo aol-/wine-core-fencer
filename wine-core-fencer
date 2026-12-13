@@ -113,14 +113,19 @@ def detect_cpu_layout() -> dict:
     render_group = ranked[0]
     wine_group = ranked[1] if n_cores >= 2 else ranked[0]
 
-    if n_cores >= 6:
-        worker_list = [g[0] for g in ranked[2:4]]
+    if n_cores >= 8:
+        worker_groups = ranked[2:4]
     elif n_cores >= 4:
-        worker_list = [ranked[2][0]]
+        worker_groups = ranked[2:3]
     else:
-        worker_list = [render_group[0]]
+        worker_groups = [render_group]
+
+    worker_list = [g[0] for g in worker_groups]
 
     isolated_sibs = set(render_group) | set(wine_group)
+    if n_cores >= 6:
+        for wg in worker_groups:
+            isolated_sibs.update(wg)
     bg_list = [c for c in sorted(set(all_cpus)) if c not in isolated_sibs] or sorted(set(all_cpus))
 
     return {
@@ -161,15 +166,44 @@ def find_pid_by_comm(comm: str) -> str:
     return ""
 
 
+def _get_thread_cpu_ticks(pid: str, tid: str) -> int:
+    """Return cumulative utime + stime ticks for a thread from /proc/<pid>/task/<tid>/stat."""
+    try:
+        raw = Path(f"/proc/{pid}/task/{tid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return 0
+        fields = raw[rparen + 2 :].split()
+        if len(fields) > 12:
+            return int(fields[11]) + int(fields[12])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def apply_affinity(ql_pid: str, ws_pid: str, layout: dict, bg_pattern: str, nice_val: int, set_gov: bool):
     if set_gov:
         ensure_performance_governor()
 
     _run_quiet(["taskset", "-p", "-c", layout["render_core"], ql_pid])
 
-    for task_dir in glob.glob(f"/proc/{ql_pid}/task/*"):
-        tid = os.path.basename(task_dir)
-        if tid != ql_pid:
+    worker_cpus = _expand_cpulist(layout["worker_cores"])
+    secondary_tids = [
+        os.path.basename(task_dir)
+        for task_dir in glob.glob(f"/proc/{ql_pid}/task/*")
+        if os.path.basename(task_dir) != ql_pid
+    ]
+
+    if len(worker_cpus) >= 2 and secondary_tids:
+        hot_tid = max(secondary_tids, key=lambda t: _get_thread_cpu_ticks(ql_pid, t))
+        hot_ticks = _get_thread_cpu_ticks(ql_pid, hot_tid)
+        primary_worker = str(worker_cpus[0])
+        aux_workers = _format_cpulist(worker_cpus[1:])
+        for tid in secondary_tids:
+            target = primary_worker if (hot_ticks > 0 and tid == hot_tid) else aux_workers
+            _run_quiet(["taskset", "-p", "-c", target, tid])
+    else:
+        for tid in secondary_tids:
             _run_quiet(["taskset", "-p", "-c", layout["worker_cores"], tid])
 
     if ws_pid:
