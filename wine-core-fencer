@@ -1,23 +1,99 @@
 #!/usr/bin/env python3
 """
 Wine Core Fencer (Latency & Frame-Time Optimizer for Wine/Proton Games)
-Automatically detects physical CPU & Hyper-Threading topology via sysfs,
-pins the game's render/input thread and wineserver to dedicated physical cores
-(avoiding Core 0 GPU/USB interrupts and HT siblings), assigns worker threads to
-secondary cores, and fences noisy background processes onto remaining CPUs.
+Automatically detects physical CPU & Hyper-Threading topology via sysfs and
+/proc/interrupts, pins the game's render/input thread and wineserver to
+dedicated zero-IRQ physical cores (isolating SMT siblings), dedicates worker
+cores to secondary GL/Vulkan driver threads, protects the display compositor
+and real-time audio path, and quarantines heavy batch & AI-agent compute into
+an IRQ-isolated SCHED_IDLE / IOPRIO_CLASS_IDLE subset with clean unfencing
+when the game exits.
 """
 
+from __future__ import annotations
+
 import argparse
+import ctypes
 import glob
+import json
 import os
+import platform
 import re
+import signal
 import subprocess
+import sys
 import time
+from collections import defaultdict
 from pathlib import Path
+from typing import Iterable, NamedTuple
+
+VERSION = "1.5.0"
+
+IRQ_DEVICE_PATTERN = re.compile(
+    r"\b(nvidia|amdgpu|nouveau|i915|xe|xhci_hcd|ehci_hcd|enp\S*|eno\S*|eth\S*|wlan\S*|wlp\S*|igc|r8169|iwlwifi|nvme\S*)\b",
+    re.IGNORECASE,
+)
+
+CRIT_IRQ_DEVICE_PATTERN = re.compile(
+    r"\b(nvidia|amdgpu|nouveau|i915|xe|xhci_hcd|ehci_hcd|snd_\S*)\b",
+    re.IGNORECASE,
+)
+
+AUDIO_COMMS = frozenset({"pipewire", "pipewire-pulse", "wireplumber"})
+DEFAULT_COMPOSITOR_COMMS = "gnome-shell,Xwayland,kwin_wayland,gamescope"
+DEFAULT_BG_PATTERN = (
+    r"chrome|brave|steam|discord|plex|pipewire|wireplumber|Xwayland|gnome-shell|"
+    r"winedevice|svchost|tabtip|awesomium|explorer|ffmpeg|steam-extract"
+)
+DEFAULT_BATCH_PATTERN = (
+    r"ffmpeg|ffprobe|handbrake|x264|x265|svt-av1|steam-extract|quakelive-shorts|"
+    r"shorts_curator|shorts_uploader|montage_builder|youtube-upload|"
+    r"language_server|antigravity-cli-daemon|cargo|rustc|cc1|cc1plus|clang|"
+    r"ld\.lld|ninja|cmake"
+)
+DEFAULT_AGENT_RUNNER_PATTERN = r"(language_server|antigravity-cli-daemon)"
+
+SCHED_OTHER = getattr(os, "SCHED_OTHER", 0)
+SCHED_BATCH = getattr(os, "SCHED_BATCH", 3)
+SCHED_IDLE = getattr(os, "SCHED_IDLE", 5)
+
+SYS_IOPRIO_SET_X86_64 = 251
+IOPRIO_WHO_PROCESS = 1
+IOPRIO_CLASS_IDLE = 3 << 13
+IOPRIO_CLASS_BE_DEFAULT = (2 << 13) | 4
+
+_LIBC: ctypes.CDLL | None = None
+_LIBC_INITIALIZED = False
 
 
-def _expand_cpulist(spec: str) -> list:
-    cpus = []
+class ProcInfo(NamedTuple):
+    pid: int
+    ppid: int
+    comm: str
+    cmdline: str
+
+
+class FencerState:
+    """Tracks modified threads so exit unfencing restores clean workstation defaults."""
+
+    def __init__(self) -> None:
+        self.was_active: bool = False
+        self.orig_compositor_nice: dict[int, int] = {}
+        self.batch_demoted_tids: dict[int, tuple[int, int]] = {}
+        self.clamped_bg_tids: set[int] = set()
+        self.ioprio_idle_tids: set[int] = set()
+        self.fenced_tids: set[int] = set()
+
+    def clear(self) -> None:
+        self.orig_compositor_nice.clear()
+        self.batch_demoted_tids.clear()
+        self.clamped_bg_tids.clear()
+        self.ioprio_idle_tids.clear()
+        self.fenced_tids.clear()
+
+
+def _expand_cpulist(spec: str) -> list[int]:
+    cpus: list[int] = []
     for part in spec.strip().split(","):
         if not part:
             continue
@@ -29,11 +105,11 @@ def _expand_cpulist(spec: str) -> list:
     return cpus
 
 
-def _format_cpulist(cpus: list) -> str:
-    if not cpus:
-        return ""
+def _format_cpulist(cpus: Iterable[int]) -> str:
     s = sorted(set(cpus))
-    ranges = []
+    if not s:
+        return ""
+    ranges: list[str] = []
     start = prev = s[0]
     for c in s[1:]:
         if c == prev + 1:
@@ -45,19 +121,96 @@ def _format_cpulist(cpus: list) -> str:
     return ",".join(ranges)
 
 
-IRQ_DEVICE_PATTERN = re.compile(
-    r"\b(nvidia|amdgpu|nouveau|i915|xe|xhci_hcd|ehci_hcd|enp\S*|eno\S*|eth\S*|wlan\S*|wlp\S*|igc|r8169|iwlwifi|nvme\S*)\b",
-    re.IGNORECASE,
-)
+def _get_libc() -> ctypes.CDLL | None:
+    global _LIBC, _LIBC_INITIALIZED
+    if not _LIBC_INITIALIZED:
+        _LIBC_INITIALIZED = True
+        try:
+            _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+        except OSError:
+            _LIBC = None
+    return _LIBC
 
 
-def get_irq_counts_by_cpu() -> dict[int, int]:
-    """Sum hardware interrupt counts per CPU for GPU, USB, NIC, and NVMe devices from /proc/interrupts."""
-    counts: dict[int, int] = {}
+def _run_quiet(cmd: list[str]) -> None:
     try:
-        lines = Path("/proc/interrupts").read_text(encoding="utf-8", errors="ignore").splitlines()
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except OSError:
-        return counts
+        pass
+
+
+def _set_ioprio_idle(tid: int, idle: bool) -> bool:
+    """Set thread/process I/O priority to idle (class 3) or best-effort default (class 2, level 4)."""
+    val = IOPRIO_CLASS_IDLE if idle else IOPRIO_CLASS_BE_DEFAULT
+    if platform.machine() == "x86_64":
+        libc = _get_libc()
+        if libc is not None:
+            try:
+                rc = libc.syscall(SYS_IOPRIO_SET_X86_64, IOPRIO_WHO_PROCESS, tid, val)
+                return rc == 0
+            except OSError:
+                return False
+    cmd = ["ionice", "-c", "3", "-p", str(tid)] if idle else ["ionice", "-c", "2", "-n", "4", "-p", str(tid)]
+    _run_quiet(cmd)
+    return True
+
+
+def _set_affinity(tid: int, cpuset: set[int]) -> bool:
+    if not cpuset:
+        return False
+    try:
+        cur = os.sched_getaffinity(tid)
+        if cur != cpuset:
+            os.sched_setaffinity(tid, cpuset)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _set_nice(tid: int, nice_val: int) -> bool:
+    try:
+        cur = os.getpriority(os.PRIO_PROCESS, tid)
+        if cur != nice_val:
+            os.setpriority(os.PRIO_PROCESS, tid, nice_val)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _set_scheduler(tid: int, policy: int) -> bool:
+    try:
+        cur = os.sched_getscheduler(tid)
+        if cur != policy:
+            os.sched_setscheduler(tid, policy, os.sched_param(0))
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _list_tids(pid: int) -> list[int]:
+    tids: list[int] = []
+    try:
+        with os.scandir(f"/proc/{pid}/task") as it:
+            for entry in it:
+                if entry.name.isdigit():
+                    tids.append(int(entry.name))
+    except OSError:
+        return [pid]
+    return tids or [pid]
+
+
+def get_irq_counts_by_cpu(
+    pattern: re.Pattern[str] = IRQ_DEVICE_PATTERN,
+    interrupts_text: str | None = None,
+) -> dict[int, int]:
+    """Sum hardware interrupt counts per CPU for matching devices from /proc/interrupts."""
+    counts: dict[int, int] = {}
+    if interrupts_text is None:
+        try:
+            interrupts_text = Path("/proc/interrupts").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return counts
+    lines = interrupts_text.splitlines()
     if not lines:
         return counts
     cpu_cols: list[int] = []
@@ -67,7 +220,7 @@ def get_irq_counts_by_cpu() -> dict[int, int]:
     if not cpu_cols:
         return counts
     for line in lines[1:]:
-        if not IRQ_DEVICE_PATTERN.search(line):
+        if not pattern.search(line):
             continue
         parts = line.split()
         if len(parts) < 1 + len(cpu_cols):
@@ -79,31 +232,51 @@ def get_irq_counts_by_cpu() -> dict[int, int]:
     return counts
 
 
-def detect_cpu_layout() -> dict:
-    """Builds optimal render, wineserver, worker, and background CPU masks from sysfs + /proc/interrupts."""
-    phys_groups = {}
-    all_cpus = []
-    for sib_file in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list")):
+def detect_cpu_layout(
+    thread_siblings: list[str] | None = None,
+    interrupts_text: str | None = None,
+) -> dict:
+    """Builds optimal render, wineserver, worker, bg, batch, and all CPU masks from sysfs + /proc/interrupts."""
+    phys_groups: dict[int, tuple[int, ...]] = {}
+    all_cpus_raw: list[int] = []
+
+    if thread_siblings is None:
+        sibling_specs: list[str] = []
+        for sib_file in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list")):
+            try:
+                sibling_specs.append(Path(sib_file).read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                continue
+    else:
+        sibling_specs = list(thread_siblings)
+
+    for spec in sibling_specs:
         try:
-            group = tuple(sorted(_expand_cpulist(Path(sib_file).read_text())))
+            group = tuple(sorted(_expand_cpulist(spec)))
             if group:
                 phys_groups[group[0]] = group
-                all_cpus.extend(group)
+                all_cpus_raw.extend(group)
         except Exception:
             continue
 
     if not phys_groups:
         n = os.cpu_count() or 4
         all_list = list(range(n))
+        bg_fallback = [0] + all_list[3:] if n > 3 else all_list
+        batch_fallback = bg_fallback[len(bg_fallback) // 2 :] or bg_fallback[:1]
         return {
             "render_core": str(min(2, n - 1)),
             "wine_core": str(min(1, n - 1)),
             "worker_cores": _format_cpulist(all_list[3:] or all_list),
-            "bg_cpus": _format_cpulist([0] + all_list[3:]),
+            "bg_cpus": _format_cpulist(bg_fallback),
+            "batch_cpus": _format_cpulist(batch_fallback),
+            "all_cpus": _format_cpulist(all_list),
             "irq_by_core": {},
         }
 
-    irq_counts = get_irq_counts_by_cpu()
+    irq_counts = get_irq_counts_by_cpu(IRQ_DEVICE_PATTERN, interrupts_text)
+    crit_irq_counts = get_irq_counts_by_cpu(CRIT_IRQ_DEVICE_PATTERN, interrupts_text)
+
     cores = [phys_groups[k] for k in sorted(phys_groups)]
     ranked = sorted(
         cores,
@@ -126,13 +299,46 @@ def detect_cpu_layout() -> dict:
     if n_cores >= 6:
         for wg in worker_groups:
             isolated_sibs.update(wg)
-    bg_list = [c for c in sorted(set(all_cpus)) if c not in isolated_sibs] or sorted(set(all_cpus))
+
+    all_sorted = sorted(set(all_cpus_raw))
+    bg_list = [c for c in all_sorted if c not in isolated_sibs] or list(all_sorted)
+
+    # Partition background cores into compositor/IRQ-reserved cores vs quiet batch_cpus
+    bg_set = set(bg_list)
+    bg_groups = [g for g in cores if set(g).issubset(bg_set)]
+    if len(bg_groups) >= 2:
+        bg_groups_sorted = sorted(
+            bg_groups,
+            key=lambda g: (
+                sum(crit_irq_counts.get(c, 0) for c in g),
+                sum(irq_counts.get(c, 0) for c in g),
+                g[0],
+            ),
+        )
+        n_batch_groups = max(1, len(bg_groups_sorted) // 2)
+        batch_groups = bg_groups_sorted[:n_batch_groups]
+        batch_list: list[int] = []
+        for g in batch_groups:
+            if len(g) >= 2:
+                # Pick only the single lowest-IRQ SMT sibling, leaving the IRQ sibling free
+                quiet_sib = min(g, key=lambda c: (irq_counts.get(c, 0), c))
+                batch_list.append(quiet_sib)
+            else:
+                batch_list.append(g[0])
+    else:
+        bg_list_sorted = sorted(
+            bg_list,
+            key=lambda c: (crit_irq_counts.get(c, 0), irq_counts.get(c, 0), c),
+        )
+        batch_list = bg_list_sorted[: max(1, len(bg_list_sorted) // 2)]
 
     return {
         "render_core": str(render_group[0]),
         "wine_core": str(wine_group[0]),
         "worker_cores": _format_cpulist(worker_list),
         "bg_cpus": _format_cpulist(bg_list),
+        "batch_cpus": _format_cpulist(batch_list),
+        "all_cpus": _format_cpulist(all_sorted),
         "irq_by_core": {
             f"core{g[0]}({','.join(map(str, g))})": sum(irq_counts.get(c, 0) for c in g)
             for g in cores
@@ -140,33 +346,89 @@ def detect_cpu_layout() -> dict:
     }
 
 
-def _run_quiet(cmd: list):
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-
-def ensure_performance_governor():
+def ensure_performance_governor() -> None:
     for gov in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
         try:
-            if Path(gov).read_text().strip() == "powersave":
+            if Path(gov).read_text(encoding="utf-8", errors="ignore").strip() == "powersave":
                 _run_quiet(["pkexec", "/usr/lib/gamemode/cpugovctl", "set", "performance"])
                 return
-        except Exception:
+        except OSError:
             continue
 
 
-def find_pid_by_comm(comm: str) -> str:
+def scan_processes() -> tuple[dict[int, ProcInfo], dict[int, list[int]]]:
+    """Single-pass in-process /proc snapshot returning pid->ProcInfo and ppid->children."""
+    procs: dict[int, ProcInfo] = {}
+    children_map: dict[int, list[int]] = defaultdict(list)
     try:
-        out = subprocess.check_output(["ps", "-eo", "pid,comm"], text=True)
-        for line in out.splitlines():
-            parts = line.split(None, 1)
-            if len(parts) == 2 and parts[1].strip() == comm:
-                return parts[0].strip()
-    except Exception:
+        with os.scandir("/proc") as it:
+            for entry in it:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                try:
+                    stat_raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+                    lparen = stat_raw.find("(")
+                    rparen = stat_raw.rfind(")")
+                    if lparen == -1 or rparen == -1 or rparen <= lparen:
+                        continue
+                    comm = stat_raw[lparen + 1 : rparen]
+                    after = stat_raw[rparen + 2 :].split()
+                    ppid = int(after[1]) if len(after) > 1 and after[1].lstrip("-").isdigit() else 0
+                except (OSError, ValueError):
+                    continue
+                try:
+                    cmd_raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+                    cmdline = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                except OSError:
+                    cmdline = ""
+                procs[pid] = ProcInfo(pid=pid, ppid=ppid, comm=comm, cmdline=cmdline)
+                children_map[ppid].append(pid)
+    except OSError:
         pass
-    return ""
+    return procs, children_map
 
 
-def _get_thread_cpu_ticks(pid: str, tid: str) -> int:
+def find_pid_by_comm(comm: str, procs: dict[int, ProcInfo] | None = None) -> int | None:
+    if procs is None:
+        procs, _ = scan_processes()
+    target15 = comm[:15]
+    for pid, info in procs.items():
+        if info.comm == comm or info.comm == target15:
+            return pid
+    return None
+
+
+def _collect_ancestors(start_pids: Iterable[int], procs: dict[int, ProcInfo]) -> set[int]:
+    ancestors: set[int] = set()
+    for spid in start_pids:
+        cur = spid
+        seen: set[int] = set()
+        while cur > 1 and cur not in seen:
+            seen.add(cur)
+            info = procs.get(cur)
+            if info is None:
+                break
+            ancestors.add(cur)
+            cur = info.ppid
+    return ancestors
+
+
+def _collect_descendants(root_pids: Iterable[int], children_map: dict[int, list[int]]) -> set[int]:
+    out: set[int] = set()
+    stack = list(root_pids)
+    while stack:
+        pid = stack.pop()
+        if pid in out:
+            continue
+        out.add(pid)
+        for child in children_map.get(pid, ()):
+            if child not in out:
+                stack.append(child)
+    return out
+
+
+def _get_thread_cpu_ticks(pid: int, tid: int) -> int:
     """Return cumulative utime + stime ticks for a thread from /proc/<pid>/task/<tid>/stat."""
     try:
         raw = Path(f"/proc/{pid}/task/{tid}/stat").read_text(encoding="utf-8", errors="ignore")
@@ -181,71 +443,362 @@ def _get_thread_cpu_ticks(pid: str, tid: str) -> int:
     return 0
 
 
-def apply_affinity(ql_pid: str, ws_pid: str, layout: dict, bg_pattern: str, nice_val: int, set_gov: bool):
+def default_state_file_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "wine-core-fencer.json"
+    return Path("/tmp") / f"wine-core-fencer-{os.getuid()}.json"
+
+
+def write_runtime_state(
+    state_file: Path,
+    active: bool,
+    game_comm: str,
+    game_pid: int | None,
+    layout: dict,
+) -> None:
+    payload = {
+        "active": bool(active),
+        "game_comm": game_comm,
+        "game_pid": game_pid,
+        "updated_at": time.time(),
+        "layout": {
+            "render_core": layout["render_core"],
+            "wine_core": layout["wine_core"],
+            "worker_cores": layout["worker_cores"],
+            "bg_cpus": layout["bg_cpus"],
+            "batch_cpus": layout["batch_cpus"],
+            "all_cpus": layout["all_cpus"],
+        },
+    }
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_file.parent / f".{state_file.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, state_file)
+    except OSError:
+        pass
+
+
+def classify_processes(
+    procs: dict[int, ProcInfo],
+    children_map: dict[int, list[int]],
+    game_pid: int,
+    ws_pid: int | None,
+    compositor_comms: set[str],
+    bg_regex: re.Pattern[str] | None,
+    batch_regex: re.Pattern[str] | None,
+    agent_runner_regex: re.Pattern[str] | None,
+    self_pid: int | None = None,
+) -> dict[str, set[int]]:
+    """
+    Classify active PIDs into strictly non-overlapping tiers in precedence order:
+      1. protected (game, wineserver, self, game ancestors)
+      2. compositor / audio
+      4. batch (batch_regex or agent-runner + recursive descendants)
+      3. bg (bg_regex not already matched above)
+    """
+    spid = self_pid if self_pid is not None else os.getpid()
+    core_pids = [game_pid] + ([ws_pid] if ws_pid else [])
+    protected = {spid} | _collect_ancestors(core_pids, procs)
+
+    agent_roots: set[int] = set()
+    if agent_runner_regex is not None:
+        for pid, info in procs.items():
+            haystack = f"{info.comm} {info.cmdline}"
+            if agent_runner_regex.search(haystack):
+                agent_roots.add(pid)
+    agent_descendants = _collect_descendants(agent_roots, children_map) - protected
+
+    compositors: set[int] = set()
+    audio: set[int] = set()
+    batch: set[int] = set()
+    bg: set[int] = set()
+
+    for pid, info in procs.items():
+        if pid in protected:
+            continue
+        # Tier 2: Display compositor & real-time audio
+        if info.comm in compositor_comms:
+            compositors.add(pid)
+            continue
+        if info.comm in AUDIO_COMMS:
+            audio.add(pid)
+            continue
+        # Tier 4: Heavy batch & AI agent tool-runners + descendants
+        haystack = f"{info.comm} {info.cmdline}"
+        if pid in agent_descendants or (batch_regex is not None and batch_regex.search(haystack)):
+            batch.add(pid)
+            continue
+        # Tier 3: General interactive background desktop apps
+        if bg_regex is not None and bg_regex.search(haystack):
+            bg.add(pid)
+
+    return {
+        "protected": protected,
+        "compositor": compositors,
+        "audio": audio,
+        "batch": batch,
+        "bg": bg,
+    }
+
+
+def apply_affinity(
+    ql_pid: int,
+    ws_pid: int | None,
+    layout: dict,
+    bg_regex: re.Pattern[str] | None,
+    batch_regex: re.Pattern[str] | None,
+    agent_runner_regex: re.Pattern[str] | None,
+    compositor_comms: set[str],
+    nice_val: int,
+    set_gov: bool,
+    state: FencerState,
+    procs: dict[int, ProcInfo] | None = None,
+    children_map: dict[int, list[int]] | None = None,
+) -> None:
     if set_gov:
         ensure_performance_governor()
 
-    _run_quiet(["taskset", "-p", "-c", layout["render_core"], ql_pid])
+    if procs is None or children_map is None:
+        procs, children_map = scan_processes()
 
+    render_set = set(_expand_cpulist(layout["render_core"]))
+    wine_set = set(_expand_cpulist(layout["wine_core"]))
     worker_cpus = _expand_cpulist(layout["worker_cores"])
-    secondary_tids = [
-        os.path.basename(task_dir)
-        for task_dir in glob.glob(f"/proc/{ql_pid}/task/*")
-        if os.path.basename(task_dir) != ql_pid
-    ]
+    bg_set = set(_expand_cpulist(layout["bg_cpus"]))
+    batch_set = set(_expand_cpulist(layout["batch_cpus"]))
 
+    # Tier 1: Game process (main render thread + dedicated GL/Vulkan worker thread + aux threads)
+    ql_tids = _list_tids(ql_pid)
+    for tid in ql_tids:
+        try:
+            pol = os.sched_getscheduler(tid)
+            if pol in (SCHED_IDLE, SCHED_BATCH):
+                _set_scheduler(tid, SCHED_OTHER)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+        _set_nice(tid, nice_val)
+
+    _set_affinity(ql_pid, render_set)
+
+    secondary_tids = [t for t in ql_tids if t != ql_pid]
     if len(worker_cpus) >= 2 and secondary_tids:
         hot_tid = max(secondary_tids, key=lambda t: _get_thread_cpu_ticks(ql_pid, t))
         hot_ticks = _get_thread_cpu_ticks(ql_pid, hot_tid)
-        primary_worker = str(worker_cpus[0])
-        aux_workers = _format_cpulist(worker_cpus[1:])
+        primary_worker_set = {worker_cpus[0]}
+        aux_worker_set = set(worker_cpus[1:])
         for tid in secondary_tids:
-            target = primary_worker if (hot_ticks > 0 and tid == hot_tid) else aux_workers
-            _run_quiet(["taskset", "-p", "-c", target, tid])
+            target_set = primary_worker_set if (hot_ticks > 0 and tid == hot_tid) else aux_worker_set
+            _set_affinity(tid, target_set)
     else:
+        worker_set = set(worker_cpus)
         for tid in secondary_tids:
-            _run_quiet(["taskset", "-p", "-c", layout["worker_cores"], tid])
+            _set_affinity(tid, worker_set)
 
+    # Tier 1b: Wineserver
     if ws_pid:
-        _run_quiet(["taskset", "-p", "-c", layout["wine_core"], ws_pid])
+        for tid in _list_tids(ws_pid):
+            try:
+                pol = os.sched_getscheduler(tid)
+                if pol in (SCHED_IDLE, SCHED_BATCH):
+                    _set_scheduler(tid, SCHED_OTHER)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+            _set_affinity(tid, wine_set)
+            _set_nice(tid, nice_val)
 
-    try:
-        bg_out = subprocess.check_output(["pgrep", "-fi", bg_pattern], text=True)
-        for bg_pid in bg_out.split():
-            if bg_pid not in (ql_pid, ws_pid):
-                _run_quiet(["taskset", "-a", "-p", "-c", layout["bg_cpus"], bg_pid])
-    except Exception:
-        pass
+    tiers = classify_processes(
+        procs=procs,
+        children_map=children_map,
+        game_pid=ql_pid,
+        ws_pid=ws_pid,
+        compositor_comms=compositor_comms,
+        bg_regex=bg_regex,
+        batch_regex=batch_regex,
+        agent_runner_regex=agent_runner_regex,
+    )
 
-    pids = [ql_pid] + ([ws_pid] if ws_pid else [])
-    _run_quiet(["renice", "-n", str(nice_val), "-p", *pids])
+    # Tier 2a: Display compositors (Xwayland, gnome-shell, etc.) -> bg_cpus + nice boost (-10)
+    for pid in tiers["compositor"]:
+        for tid in _list_tids(pid):
+            if _set_affinity(tid, bg_set):
+                state.fenced_tids.add(tid)
+            try:
+                cur_nice = os.getpriority(os.PRIO_PROCESS, tid)
+                if tid not in state.orig_compositor_nice:
+                    state.orig_compositor_nice[tid] = cur_nice
+                if cur_nice > nice_val:
+                    _set_nice(tid, nice_val)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+    # Tier 2b: Real-time audio (pipewire, pipewire-pulse, wireplumber) -> bg_cpus only, preserve RT/nice!
+    for pid in tiers["audio"]:
+        for tid in _list_tids(pid):
+            if _set_affinity(tid, bg_set):
+                state.fenced_tids.add(tid)
+
+    # Tier 4: Heavy batch & AI agent tool-runners + descendants -> batch_cpus + SCHED_IDLE + NI=19 + IOPRIO_IDLE
+    for pid in tiers["batch"]:
+        for tid in _list_tids(pid):
+            if _set_affinity(tid, batch_set):
+                state.fenced_tids.add(tid)
+            try:
+                cur_pol = os.sched_getscheduler(tid)
+                cur_nice = os.getpriority(os.PRIO_PROCESS, tid)
+                if tid not in state.batch_demoted_tids:
+                    state.batch_demoted_tids[tid] = (cur_pol, cur_nice)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+            _set_nice(tid, 19)
+            _set_scheduler(tid, SCHED_IDLE)
+            if tid not in state.ioprio_idle_tids:
+                if _set_ioprio_idle(tid, True):
+                    state.ioprio_idle_tids.add(tid)
+
+    # Tier 3: Interactive background desktop apps -> bg_cpus + clamp negative nice (<0) to 0
+    for pid in tiers["bg"]:
+        for tid in _list_tids(pid):
+            if _set_affinity(tid, bg_set):
+                state.fenced_tids.add(tid)
+            try:
+                cur_nice = os.getpriority(os.PRIO_PROCESS, tid)
+                if cur_nice < 0:
+                    if _set_nice(tid, 0):
+                        state.clamped_bg_tids.add(tid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
 
-def clean_quakelive_repconfigs():
+def unfence_all(
+    layout: dict,
+    bg_regex: re.Pattern[str] | None,
+    batch_regex: re.Pattern[str] | None,
+    agent_runner_regex: re.Pattern[str] | None,
+    compositor_comms: set[str],
+    nice_val: int,
+    state: FencerState,
+    startup_heal: bool = False,
+) -> None:
+    """Restore full all_cpus affinity and normal scheduling once the game exits (or on idle startup)."""
+    all_set = set(_expand_cpulist(layout["all_cpus"]))
+    if not all_set:
+        return
+
+    # 1. Restore explicitly tracked TIDs from the active match session
+    for tid in list(state.fenced_tids):
+        _set_affinity(tid, all_set)
+
+    for tid, orig_nice in list(state.orig_compositor_nice.items()):
+        _set_nice(tid, orig_nice)
+
+    for tid, (orig_pol, orig_nice) in list(state.batch_demoted_tids.items()):
+        if orig_pol != SCHED_IDLE:
+            _set_scheduler(tid, SCHED_OTHER)
+            # Never restore Electron/agent negative nice (-8); restore >= 0 or 0
+            target_nice = orig_nice if orig_nice >= 0 else 0
+            _set_nice(tid, target_nice)
+        else:
+            # Already SCHED_IDLE (e.g. systemd service with CPUSchedulingPolicy=idle): preserve
+            pass
+
+    for tid in list(state.ioprio_idle_tids):
+        orig = state.batch_demoted_tids.get(tid)
+        if orig is None or orig[0] != SCHED_IDLE:
+            _set_ioprio_idle(tid, False)
+
+    state.clear()
+
+    # 2. Sweep matching desktop/agent processes (catches children spawned between polls or pre-restart pinning)
+    procs, children_map = scan_processes()
+    self_pid = os.getpid()
+    agent_roots: set[int] = set()
+    if agent_runner_regex is not None:
+        for pid, info in procs.items():
+            if pid != self_pid and agent_runner_regex.search(f"{info.comm} {info.cmdline}"):
+                agent_roots.add(pid)
+    agent_desc = _collect_descendants(agent_roots, children_map) - {self_pid}
+
+    for pid, info in procs.items():
+        if pid == self_pid:
+            continue
+        haystack = f"{info.comm} {info.cmdline}"
+        is_comp = info.comm in compositor_comms
+        is_audio = info.comm in AUDIO_COMMS
+        is_agent = pid in agent_desc
+        is_batch = batch_regex is not None and bool(batch_regex.search(haystack))
+        is_bg = bg_regex is not None and bool(bg_regex.search(haystack))
+
+        if not (is_comp or is_audio or is_agent or is_batch or is_bg):
+            continue
+
+        for tid in _list_tids(pid):
+            _set_affinity(tid, all_set)
+            if is_agent:
+                try:
+                    if os.sched_getscheduler(tid) == SCHED_IDLE:
+                        _set_scheduler(tid, SCHED_OTHER)
+                        _set_nice(tid, 0)
+                        _set_ioprio_idle(tid, False)
+                    elif startup_heal and os.getpriority(os.PRIO_PROCESS, tid) < 0:
+                        _set_nice(tid, 0)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            elif is_comp and startup_heal:
+                try:
+                    if os.getpriority(os.PRIO_PROCESS, tid) == nice_val:
+                        _set_nice(tid, 0)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+
+
+def clean_quakelive_repconfigs() -> None:
     for cfg in glob.glob(os.path.expanduser("~/.local/share/Steam/steamapps/common/Quake Live/*/baseq3/repconfig.cfg")):
         try:
             p = Path(cfg)
             txt = p.read_text(encoding="latin1", errors="ignore")
-            new_txt = txt.replace('seta cg_autoAction "3"', 'seta cg_autoAction "0"').replace('seta cg_nopredict "1"', 'seta cg_nopredict "0"')
+            new_txt = txt.replace('seta cg_autoAction "3"', 'seta cg_autoAction "0"').replace(
+                'seta cg_nopredict "1"', 'seta cg_nopredict "0"'
+            )
             if new_txt != txt:
                 p.write_text(new_txt, encoding="latin1")
-        except Exception:
+        except OSError:
             pass
 
 
-def main():
+def main() -> None:
     default_layout = detect_cpu_layout()
-    parser = argparse.ArgumentParser(description="CPU core-pinning and background thread fencer for Wine/Proton games.")
+    parser = argparse.ArgumentParser(
+        description="CPU core-pinning, compositor protection, and SCHED_IDLE batch/agent fencer for Wine/Proton games."
+    )
+    parser.add_argument("--version", action="version", version=f"wine-core-fencer {VERSION}")
     parser.add_argument("--game-comm", default="quakelive_steam", help="Process comm name to pin (default: quakelive_steam)")
     parser.add_argument("--render-core", default=default_layout["render_core"], help="CPU core for game main thread")
     parser.add_argument("--wine-core", default=default_layout["wine_core"], help="CPU core for wineserver")
     parser.add_argument("--worker-cores", default=default_layout["worker_cores"], help="CPU list for secondary game threads")
     parser.add_argument("--bg-cpus", default=default_layout["bg_cpus"], help="CPU list for fenced background processes")
-    parser.add_argument("--bg-pattern", default="chrome|brave|steam|discord|plex|pipewire|wireplumber|Xwayland|gnome-shell|winedevice|svchost|tabtip|awesomium|explorer|ffmpeg|steam-extract")
-    parser.add_argument("--nice", type=int, default=-10, help="Renice priority when permitted (default: -10)")
+    parser.add_argument("--batch-cpus", default=default_layout["batch_cpus"], help="CPU list for quarantined SCHED_IDLE batch/agent jobs")
+    parser.add_argument("--bg-pattern", default=DEFAULT_BG_PATTERN, help="Regex matching interactive background processes")
+    parser.add_argument("--batch-pattern", default=DEFAULT_BATCH_PATTERN, help="Regex matching heavy batch/compute processes")
+    parser.add_argument(
+        "--agent-runner-pattern",
+        default=DEFAULT_AGENT_RUNNER_PATTERN,
+        help="Regex matching AI/CLI agent runners whose entire descendant tree is quarantined during matches",
+    )
+    parser.add_argument(
+        "--compositor-comms",
+        default=DEFAULT_COMPOSITOR_COMMS,
+        help="Comma-separated display compositor comm names boosted to --nice during matches",
+    )
+    parser.add_argument("--nice", type=int, default=-10, help="Renice priority for game/wineserver/compositor when permitted (default: -10)")
+    parser.add_argument("--poll-interval", type=float, default=0.5, help="Active-game poll interval in seconds (default: 0.5)")
+    parser.add_argument("--idle-interval", type=float, default=1.5, help="Idle poll interval in seconds (default: 1.5)")
+    parser.add_argument("--state-file", default=str(default_state_file_path()), help="Runtime JSON state file path")
     parser.add_argument("--no-governor", action="store_true", help="Do not switch cpufreq governor to performance")
     parser.add_argument("--clean-ql-cfg", action="store_true", help="Reset intrusive repconfig.cfg cvars when Quake Live is idle")
     parser.add_argument("--print-layout", action="store_true", help="Print computed CPU topology layout and exit")
+    parser.add_argument("--once", action="store_true", help="Run a single evaluation pass and exit")
     args = parser.parse_args()
 
     layout = {
@@ -253,25 +806,82 @@ def main():
         "wine_core": args.wine_core,
         "worker_cores": args.worker_cores,
         "bg_cpus": args.bg_cpus,
+        "batch_cpus": args.batch_cpus,
+        "all_cpus": default_layout["all_cpus"],
     }
     if args.print_layout:
         print(f"Detected/Active CPU layout: {layout}", flush=True)
         return
 
-    print(f"[*] Wine Core Fencer watching comm='{args.game_comm}' with layout {layout}", flush=True)
+    bg_regex = re.compile(args.bg_pattern, re.IGNORECASE) if args.bg_pattern else None
+    batch_regex = re.compile(args.batch_pattern, re.IGNORECASE) if args.batch_pattern else None
+    agent_runner_regex = re.compile(args.agent_runner_pattern, re.IGNORECASE) if args.agent_runner_pattern else None
+    compositor_comms = {c.strip() for c in args.compositor_comms.split(",") if c.strip()}
+    state_file = Path(args.state_file)
+    state = FencerState()
+
+    print(
+        f"[*] Wine Core Fencer v{VERSION} watching comm='{args.game_comm}' with layout {layout}",
+        flush=True,
+    )
     if not args.no_governor:
         ensure_performance_governor()
 
+    def _handle_stop(signum: int, _frame: object) -> None:
+        if state.was_active:
+            unfence_all(layout, bg_regex, batch_regex, agent_runner_regex, compositor_comms, args.nice, state)
+        write_runtime_state(state_file, False, args.game_comm, None, layout)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    # Initial check: if idle on startup, heal any leftover pinning from a previous run
+    first_pass = True
     while True:
-        game_pid = find_pid_by_comm(args.game_comm)
-        if game_pid:
-            ws_pid = find_pid_by_comm("wineserver")
-            apply_affinity(game_pid, ws_pid, layout, args.bg_pattern, args.nice, not args.no_governor)
-            time.sleep(5)
+        procs, children_map = scan_processes()
+        game_pid = find_pid_by_comm(args.game_comm, procs)
+        if game_pid is not None:
+            ws_pid = find_pid_by_comm("wineserver", procs)
+            apply_affinity(
+                ql_pid=game_pid,
+                ws_pid=ws_pid,
+                layout=layout,
+                bg_regex=bg_regex,
+                batch_regex=batch_regex,
+                agent_runner_regex=agent_runner_regex,
+                compositor_comms=compositor_comms,
+                nice_val=args.nice,
+                set_gov=not args.no_governor,
+                state=state,
+                procs=procs,
+                children_map=children_map,
+            )
+            state.was_active = True
+            write_runtime_state(state_file, True, args.game_comm, game_pid, layout)
+            if args.once:
+                return
+            time.sleep(max(0.1, args.poll_interval))
         else:
+            if state.was_active or first_pass:
+                unfence_all(
+                    layout=layout,
+                    bg_regex=bg_regex,
+                    batch_regex=batch_regex,
+                    agent_runner_regex=agent_runner_regex,
+                    compositor_comms=compositor_comms,
+                    nice_val=args.nice,
+                    state=state,
+                    startup_heal=first_pass,
+                )
+                state.was_active = False
+            write_runtime_state(state_file, False, args.game_comm, None, layout)
             if args.clean_ql_cfg:
                 clean_quakelive_repconfigs()
-            time.sleep(3)
+            if args.once:
+                return
+            time.sleep(max(0.2, args.idle_interval))
+        first_pass = False
 
 
 if __name__ == "__main__":

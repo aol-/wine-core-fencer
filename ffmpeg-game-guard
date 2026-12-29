@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""
+FFmpeg / FFprobe Mid-Match Guard Wrapper (part of Wine Core Fencer v1.5.0).
+
+Install via symlinks in ~/.local/bin/ffmpeg and ~/.local/bin/ffprobe (ahead of
+/usr/bin in PATH).
+
+- Outside a match: immediately execs the real /usr/bin/ffmpeg or /usr/bin/ffprobe
+  with zero overhead and full multi-core performance.
+- Mid-match (while a watched game is running):
+  1. Immediately pins itself to the IRQ-isolated batch_cpus mask, sets
+     SCHED_IDLE, nice +19, and IOPRIO_CLASS_IDLE before execv().
+  2. Caps OpenMP/BLAS thread-pool env vars to 1.
+  3. For decode/filter/encode ffmpeg jobs, serializes concurrent launches
+     1-at-a-time via an inherited flock FD (so parallel `ffmpeg ... &` storms
+     queue cleanly instead of spawning 300+ threads), while lightweight
+     `-c copy` stream-copy remuxes bypass the queue.
+  4. Injects `-filter_threads 1 -filter_complex_threads 1` and `-threads 1`
+     around `-i` inputs and output options unless the caller explicitly passed
+     thread flags.
+
+License: GPL-3.0-or-later
+"""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import json
+import os
+import platform
+import sys
+import time
+from pathlib import Path
+
+SCHED_IDLE = getattr(os, "SCHED_IDLE", 5)
+SYS_IOPRIO_SET_X86_64 = 251
+IOPRIO_WHO_PROCESS = 1
+IOPRIO_CLASS_IDLE = 3 << 13
+
+DEFAULT_GAMES = ("quakelive_steam",)
+STREAM_COPY_CODEC_FLAGS = frozenset({"-c", "-codec", "-c:v", "-codec:v", "-vcodec"})
+VIDEO_FILTER_FLAGS = frozenset({"-vf", "-filter:v", "-lavfi", "-filter_complex", "-filter_complex_script"})
+EXISTING_THREAD_FLAGS = frozenset({"-threads", "-filter_threads", "-filter_complex_threads"})
+
+
+def parse_cpulist(spec: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = map(int, part.split("-", 1))
+            cpus.update(range(lo, hi + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def resolve_real_binary(tool_name: str, self_file: str | None = None, path_env: str | None = None) -> str:
+    """Find the real ffmpeg/ffprobe binary on PATH, skipping any link to this wrapper."""
+    self_real = os.path.realpath(self_file or __file__)
+    search_path = path_env if path_env is not None else os.environ.get("PATH", "")
+    for directory in search_path.split(os.pathsep):
+        if not directory:
+            continue
+        cand = os.path.join(directory, tool_name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            if os.path.realpath(cand) != self_real:
+                return cand
+    fallback = f"/usr/bin/{tool_name}"
+    if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        return fallback
+    raise FileNotFoundError(f"Could not locate real '{tool_name}' binary on PATH or /usr/bin")
+
+
+def default_state_file() -> Path:
+    override = os.environ.get("WINE_CORE_FENCER_STATE")
+    if override:
+        return Path(override)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "wine-core-fencer.json"
+    return Path("/tmp") / f"wine-core-fencer-{os.getuid()}.json"
+
+
+def default_lock_file() -> Path:
+    override = os.environ.get("WINE_CORE_FENCER_FFMPEG_LOCK")
+    if override:
+        return Path(override)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "wine-core-fencer-ffmpeg.lock"
+    return Path("/tmp") / f"wine-core-fencer-ffmpeg-{os.getuid()}.lock"
+
+
+def _scan_proc_for_games(games: tuple[str, ...]) -> bool:
+    targets = set(games) | {g[:15] for g in games}
+    try:
+        with os.scandir("/proc") as it:
+            for entry in it:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    comm = Path(f"/proc/{entry.name}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+                    if comm in targets:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def _fallback_batch_cpus() -> set[int]:
+    try:
+        avail = sorted(os.sched_getaffinity(0))
+    except OSError:
+        avail = list(range(os.cpu_count() or 2))
+    if len(avail) >= 4:
+        return set(avail[len(avail) // 2 : len(avail) // 2 + 2])
+    return set(avail[: max(1, len(avail) // 2)])
+
+
+def detect_game_state(
+    state_file: Path | None = None,
+    games_env: str | None = None,
+    now: float | None = None,
+) -> tuple[bool, set[int]]:
+    """
+    Returns (game_active, batch_cpuset).
+    Uses wine-core-fencer.json when fresh and matching watched games, with /proc fallback.
+    """
+    if os.environ.get("WINE_CORE_FENCER_BYPASS") == "1":
+        return False, set()
+
+    raw_games = games_env if games_env is not None else os.environ.get("WINE_CORE_FENCER_GAMES")
+    if raw_games:
+        watched_games = tuple(g.strip() for g in raw_games.split(",") if g.strip())
+    else:
+        watched_games = DEFAULT_GAMES
+
+    sfile = state_file or default_state_file()
+    batch_cpus: set[int] = set()
+    state_active: bool | None = None
+    ts_now = now if now is not None else time.time()
+
+    try:
+        data = json.loads(sfile.read_text(encoding="utf-8"))
+        layout = data.get("layout") or {}
+        if isinstance(layout.get("batch_cpus"), str) and layout["batch_cpus"].strip():
+            batch_cpus = parse_cpulist(layout["batch_cpus"])
+        updated_at = float(data.get("updated_at") or 0.0)
+        game_comm = str(data.get("game_comm") or "")
+        if (ts_now - updated_at) <= 5.0 and (not raw_games or game_comm in watched_games):
+            state_active = bool(data.get("active"))
+    except (OSError, ValueError, TypeError):
+        pass
+
+    if os.environ.get("WINE_CORE_FENCER_FORCE_ACTIVE") == "1":
+        return True, (batch_cpus or _fallback_batch_cpus())
+
+    if state_active is not None:
+        return state_active, (batch_cpus or _fallback_batch_cpus())
+
+    active = _scan_proc_for_games(watched_games)
+    return active, (batch_cpus or _fallback_batch_cpus())
+
+
+def is_stream_copy(args: list[str]) -> bool:
+    """Return True for pure stream-copy remux invocations (no video filtering/re-encoding)."""
+    for tok in args:
+        if tok in VIDEO_FILTER_FLAGS:
+            return False
+    for idx, tok in enumerate(args):
+        if tok in STREAM_COPY_CODEC_FLAGS and idx + 1 < len(args) and args[idx + 1] == "copy":
+            return True
+    return False
+
+
+def rewrite_ffmpeg_args(args: list[str]) -> list[str]:
+    """
+    Inject single-threaded filter/decoder/encoder flags when `-i` is present and
+    the caller did not already specify thread limits.
+    """
+    if "-i" not in args:
+        return list(args)
+    if any(tok in EXISTING_THREAD_FLAGS for tok in args):
+        return list(args)
+
+    rewritten: list[str] = ["-filter_threads", "1", "-filter_complex_threads", "1"]
+    last_i_pos: int | None = None
+    for idx, tok in enumerate(args):
+        if tok == "-i" and idx + 1 < len(args):
+            rewritten.extend(["-threads", "1", "-i"])
+            last_i_pos = len(rewritten) - 1
+        else:
+            rewritten.append(tok)
+
+    # If output options/target follow the last `-i <input_url>`, cap output encoder threads too
+    if last_i_pos is not None:
+        output_start = last_i_pos + 2
+        if len(rewritten) > output_start:
+            rewritten[output_start:output_start] = ["-threads", "1"]
+
+    return rewritten
+
+
+def _apply_idle_containment(batch_cpus: set[int]) -> None:
+    if batch_cpus:
+        try:
+            os.sched_setaffinity(0, batch_cpus)
+        except OSError:
+            pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 19)
+    except OSError:
+        pass
+    try:
+        os.sched_setscheduler(0, SCHED_IDLE, os.sched_param(0))
+    except OSError:
+        pass
+    if platform.machine() == "x86_64":
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.syscall(SYS_IOPRIO_SET_X86_64, IOPRIO_WHO_PROCESS, 0, IOPRIO_CLASS_IDLE)
+        except OSError:
+            pass
+
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[var] = "1"
+
+
+def main() -> None:
+    invoked = os.path.basename(sys.argv[0])
+    tool_name = "ffprobe" if "ffprobe" in invoked else "ffmpeg"
+    real_bin = resolve_real_binary(tool_name)
+    args = sys.argv[1:]
+
+    active, batch_cpus = detect_game_state()
+    if not active:
+        os.execv(real_bin, [real_bin, *args])
+
+    _apply_idle_containment(batch_cpus)
+
+    final_args = list(args)
+    if tool_name == "ffmpeg":
+        if "-i" in args and not is_stream_copy(args):
+            lock_path = default_lock_file()
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                os.set_inheritable(lock_fd, True)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                pass
+        final_args = rewrite_ffmpeg_args(args)
+
+    os.execv(real_bin, [real_bin, *final_args])
+
+
+if __name__ == "__main__":
+    main()
