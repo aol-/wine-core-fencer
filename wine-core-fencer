@@ -16,6 +16,7 @@ import argparse
 import ctypes
 import glob
 import json
+import math
 import os
 import platform
 import re
@@ -27,7 +28,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterable, NamedTuple
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 IRQ_DEVICE_PATTERN = re.compile(
     r"\b(nvidia|amdgpu|nouveau|i915|xe|xhci_hcd|ehci_hcd|enp\S*|eno\S*|eth\S*|wlan\S*|wlp\S*|igc|r8169|iwlwifi|nvme\S*)\b",
@@ -56,6 +57,7 @@ DEFAULT_AGENT_RUNNER_PATTERN = r"(language_server|antigravity-cli-daemon)"
 SCHED_OTHER = getattr(os, "SCHED_OTHER", 0)
 SCHED_BATCH = getattr(os, "SCHED_BATCH", 3)
 SCHED_IDLE = getattr(os, "SCHED_IDLE", 5)
+SCHED_RESET_ON_FORK = getattr(os, "SCHED_RESET_ON_FORK", 0x40000000)
 
 SYS_IOPRIO_SET_X86_64 = 251
 IOPRIO_WHO_PROCESS = 1
@@ -95,14 +97,108 @@ class FencerState:
 def _expand_cpulist(spec: str) -> list[int]:
     cpus: list[int] = []
     for part in spec.strip().split(","):
+        part = part.strip()
         if not part:
             continue
         if "-" in part:
             lo, hi = map(int, part.split("-", 1))
+            if lo > hi:
+                raise ValueError(f"Invalid CPU range '{part}' in '{spec}'")
             cpus.extend(range(lo, hi + 1))
         else:
             cpus.append(int(part))
     return cpus
+
+
+def parse_cache_size_kb(spec: str) -> int:
+    """Parse sysfs cache size strings like '98304K', '32M', '1G', or '1024B' into KiB."""
+    s = spec.strip().upper()
+    if not s:
+        return 0
+    m = re.match(r"^(\d+)\s*(G|M|K|B)?(?:IB|B)?$", s)
+    if not m:
+        return 0
+    val = int(m.group(1))
+    unit = m.group(2)
+    if unit == "B":
+        return val // 1024
+    if unit == "G":
+        return val * 1024 * 1024
+    if unit == "M":
+        return val * 1024
+    return val
+
+
+def detect_l3_domains(
+    sysfs_cpu_root: Path | None = None,
+    l3_domains: list[dict] | None = None,
+) -> list[dict]:
+    """
+    Auto-detect physical L3 / CCD cache-complex domains from sysfs
+    (`/sys/devices/system/cpu/cpu*/cache/index*/{level,size,shared_cpu_list}`).
+    Returns sorted domains: `[{"id": 0, "cpus": (0,...), "cpulist": "...", "l3_kb": 98304}, ...]`.
+    """
+    if l3_domains is not None:
+        normalized: dict[tuple[int, ...], int] = {}
+        for dom in l3_domains:
+            raw_cpus = dom.get("cpus")
+            if isinstance(raw_cpus, str):
+                cpus = tuple(sorted(set(_expand_cpulist(raw_cpus))))
+            elif raw_cpus is not None:
+                cpus = tuple(sorted(set(int(c) for c in raw_cpus)))
+            elif isinstance(dom.get("cpulist"), str):
+                cpus = tuple(sorted(set(_expand_cpulist(dom["cpulist"]))))
+            else:
+                continue
+            if not cpus:
+                continue
+            l3_kb = int(dom.get("l3_kb") or parse_cache_size_kb(str(dom.get("size") or "")))
+            normalized[cpus] = max(normalized.get(cpus, 0), l3_kb)
+        out = []
+        for idx, cpus in enumerate(sorted(normalized, key=lambda t: t[0])):
+            out.append({
+                "id": idx,
+                "cpus": cpus,
+                "cpulist": _format_cpulist(cpus),
+                "l3_kb": normalized[cpus],
+            })
+        return out
+
+    root = sysfs_cpu_root or Path("/sys/devices/system/cpu")
+    discovered: dict[tuple[int, ...], int] = {}
+    if root.is_dir():
+        for cpu_dir in sorted(root.glob("cpu[0-9]*")):
+            cache_dir = cpu_dir / "cache"
+            if not cache_dir.is_dir():
+                continue
+            for idx_dir in sorted(cache_dir.glob("index*")):
+                try:
+                    lvl_file = idx_dir / "level"
+                    if not lvl_file.is_file():
+                        continue
+                    if lvl_file.read_text(encoding="utf-8", errors="ignore").strip() != "3":
+                        continue
+                    shared_file = idx_dir / "shared_cpu_list"
+                    if not shared_file.is_file():
+                        continue
+                    cpus = tuple(sorted(set(_expand_cpulist(shared_file.read_text(encoding="utf-8", errors="ignore")))))
+                    if not cpus:
+                        continue
+                    size_file = idx_dir / "size"
+                    l3_kb = parse_cache_size_kb(size_file.read_text(encoding="utf-8", errors="ignore")) if size_file.is_file() else 0
+                    discovered[cpus] = max(discovered.get(cpus, 0), l3_kb)
+                except (OSError, ValueError):
+                    continue
+
+    out = []
+    for idx, cpus in enumerate(sorted(discovered, key=lambda t: t[0])):
+        out.append({
+            "id": idx,
+            "cpus": cpus,
+            "cpulist": _format_cpulist(cpus),
+            "l3_kb": discovered[cpus],
+        })
+    return out
 
 
 def _format_cpulist(cpus: Iterable[int]) -> str:
@@ -235,18 +331,30 @@ def get_irq_counts_by_cpu(
 def detect_cpu_layout(
     thread_siblings: list[str] | None = None,
     interrupts_text: str | None = None,
+    l3_domains: list[dict] | None = None,
+    sysfs_cpu_root: Path | None = None,
 ) -> dict:
-    """Builds optimal render, wineserver, worker, bg, batch, and all CPU masks from sysfs + /proc/interrupts."""
+    """
+    Builds optimal render, wineserver, worker, bg, batch, and all CPU masks from sysfs
+    SMT + L3/CCD cache-complex topology and /proc/interrupts.
+
+    On multi-CCD / multi-L3-complex CPUs (e.g. Ryzen 9 7950X3D/9950X3D), keeps all game
+    threads (render, wineserver, workers) inside the highest-L3 / lowest-IRQ primary CCD
+    so they share L3 with zero cross-CCD hops, while fencing batch/ffmpeg workloads onto
+    secondary CCD/L3 complexes.
+    """
     phys_groups: dict[int, tuple[int, ...]] = {}
     all_cpus_raw: list[int] = []
 
     if thread_siblings is None:
+        cpu_root = sysfs_cpu_root or Path("/sys/devices/system/cpu")
         sibling_specs: list[str] = []
-        for sib_file in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list")):
-            try:
-                sibling_specs.append(Path(sib_file).read_text(encoding="utf-8", errors="ignore"))
-            except OSError:
-                continue
+        if cpu_root.is_dir():
+            for sib_file in sorted(cpu_root.glob("cpu[0-9]*/topology/thread_siblings_list")):
+                try:
+                    sibling_specs.append(sib_file.read_text(encoding="utf-8", errors="ignore"))
+                except OSError:
+                    continue
     else:
         sibling_specs = list(thread_siblings)
 
@@ -272,66 +380,164 @@ def detect_cpu_layout(
             "batch_cpus": _format_cpulist(batch_fallback),
             "all_cpus": _format_cpulist(all_list),
             "irq_by_core": {},
+            "l3_domains": [],
+            "game_ccd_id": None,
+            "game_ccd_cpus": "",
+            "game_ccd_l3_kb": 0,
+            "secondary_ccd_cpus": "",
+            "topology_mode": "fallback",
         }
 
     irq_counts = get_irq_counts_by_cpu(IRQ_DEVICE_PATTERN, interrupts_text)
     crit_irq_counts = get_irq_counts_by_cpu(CRIT_IRQ_DEVICE_PATTERN, interrupts_text)
 
     cores = [phys_groups[k] for k in sorted(phys_groups)]
-    ranked = sorted(
-        cores,
-        key=lambda g: (sum(irq_counts.get(c, 0) for c in g), 1 if g[0] == 0 else 0, g[0]),
-    )
-    n_cores = len(ranked)
-    render_group = ranked[0]
-    wine_group = ranked[1] if n_cores >= 2 else ranked[0]
+    all_sorted = sorted(set(all_cpus_raw))
+    all_cpu_set = set(all_sorted)
 
-    if n_cores >= 8:
-        worker_groups = ranked[2:4]
-    elif n_cores >= 4:
-        worker_groups = ranked[2:3]
+    # Detect L3 / CCD cache domains (avoid scanning host sysfs when synthetic thread_siblings are supplied)
+    if l3_domains is not None or sysfs_cpu_root is not None or thread_siblings is None:
+        raw_domains = detect_l3_domains(sysfs_cpu_root=sysfs_cpu_root, l3_domains=l3_domains)
     else:
-        worker_groups = [render_group]
+        raw_domains = []
+
+    # Filter domains to CPUs present in our detected topology
+    active_domains: list[dict] = []
+    for dom in raw_domains:
+        dom_cpus = tuple(c for c in dom["cpus"] if c in all_cpu_set)
+        if dom_cpus:
+            dom_cores = [g for g in cores if set(g).issubset(set(dom_cpus))]
+            if dom_cores:
+                active_domains.append({
+                    "id": len(active_domains),
+                    "cpus": dom_cpus,
+                    "cpulist": _format_cpulist(dom_cpus),
+                    "l3_kb": dom["l3_kb"],
+                    "cores": dom_cores,
+                })
+
+    multi_ccd = len(active_domains) >= 2
+    game_domain: dict | None = None
+    secondary_cpus_list: list[int] = []
+
+    if multi_ccd:
+        # Prefer largest L3 (3D V-Cache CCD), then more physical cores, then lowest crit/total IRQs
+        ranked_domains = sorted(
+            active_domains,
+            key=lambda d: (
+                -d["l3_kb"],
+                -len(d["cores"]),
+                sum(crit_irq_counts.get(c, 0) for c in d["cpus"]),
+                sum(irq_counts.get(c, 0) for c in d["cpus"]),
+                d["cpus"][0],
+            ),
+        )
+        game_domain = ranked_domains[0]
+        game_ccd_cpu_set = set(game_domain["cpus"])
+        secondary_cpus_list = sorted(c for c in all_sorted if c not in game_ccd_cpu_set)
+
+        # Pick render, wineserver, and worker cores inside the primary game CCD so game threads share L3
+        ccd_ranked = sorted(
+            game_domain["cores"],
+            key=lambda g: (sum(irq_counts.get(c, 0) for c in g), 1 if g[0] == 0 else 0, g[0]),
+        )
+        n_ccd_cores = len(ccd_ranked)
+        render_group = ccd_ranked[0]
+        wine_group = ccd_ranked[1] if n_ccd_cores >= 2 else ccd_ranked[0]
+        if n_ccd_cores >= 6:
+            worker_groups = ccd_ranked[2:4]
+        elif n_ccd_cores >= 3:
+            worker_groups = ccd_ranked[2:3]
+        else:
+            worker_groups = [render_group]
+
+        isolated_sibs = set(render_group) | set(wine_group)
+        if n_ccd_cores >= 4:
+            for wg in worker_groups:
+                isolated_sibs.update(wg)
+    else:
+        if len(active_domains) == 1:
+            game_domain = active_domains[0]
+        ranked = sorted(
+            cores,
+            key=lambda g: (sum(irq_counts.get(c, 0) for c in g), 1 if g[0] == 0 else 0, g[0]),
+        )
+        n_cores = len(ranked)
+        render_group = ranked[0]
+        wine_group = ranked[1] if n_cores >= 2 else ranked[0]
+
+        if n_cores >= 8:
+            worker_groups = ranked[2:4]
+        elif n_cores >= 4:
+            worker_groups = ranked[2:3]
+        else:
+            worker_groups = [render_group]
+
+        isolated_sibs = set(render_group) | set(wine_group)
+        if n_cores >= 6:
+            for wg in worker_groups:
+                isolated_sibs.update(wg)
 
     worker_list = [g[0] for g in worker_groups]
-
-    isolated_sibs = set(render_group) | set(wine_group)
-    if n_cores >= 6:
-        for wg in worker_groups:
-            isolated_sibs.update(wg)
-
-    all_sorted = sorted(set(all_cpus_raw))
     bg_list = [c for c in all_sorted if c not in isolated_sibs] or list(all_sorted)
 
     # Partition background cores into compositor/IRQ-reserved cores vs quiet batch_cpus
     bg_set = set(bg_list)
-    bg_groups = [g for g in cores if set(g).issubset(bg_set)]
-    if len(bg_groups) >= 2:
-        bg_groups_sorted = sorted(
-            bg_groups,
-            key=lambda g: (
-                sum(crit_irq_counts.get(c, 0) for c in g),
-                sum(irq_counts.get(c, 0) for c in g),
-                g[0],
-            ),
-        )
-        n_batch_groups = max(1, len(bg_groups_sorted) // 2)
-        batch_groups = bg_groups_sorted[:n_batch_groups]
-        batch_list: list[int] = []
-        for g in batch_groups:
-            if len(g) >= 2:
-                # Pick only the single lowest-IRQ SMT sibling, leaving the IRQ sibling free
-                quiet_sib = min(g, key=lambda c: (irq_counts.get(c, 0), c))
-                batch_list.append(quiet_sib)
-            else:
-                batch_list.append(g[0])
+    if multi_ccd and secondary_cpus_list:
+        sec_set = set(secondary_cpus_list) & bg_set
+        sec_groups = [g for g in cores if set(g).issubset(sec_set)]
+        if sec_groups:
+            sec_sorted = sorted(
+                sec_groups,
+                key=lambda g: (
+                    sum(crit_irq_counts.get(c, 0) for c in g),
+                    sum(irq_counts.get(c, 0) for c in g),
+                    g[0],
+                ),
+            )
+            # Use quietest physical cores on the secondary CCD so batch/ffmpeg stays off the game L3
+            n_batch_groups = max(1, len(sec_sorted) // 2) if len(sec_sorted) >= 2 else 1
+            batch_list: list[int] = []
+            for g in sec_sorted[:n_batch_groups]:
+                if len(g) >= 2:
+                    quiet_sib = min(g, key=lambda c: (irq_counts.get(c, 0), c))
+                    batch_list.append(quiet_sib)
+                else:
+                    batch_list.append(g[0])
+        else:
+            batch_list = sorted(sec_set)[: max(1, len(sec_set) // 2)] or bg_list[:1]
     else:
-        bg_list_sorted = sorted(
-            bg_list,
-            key=lambda c: (crit_irq_counts.get(c, 0), irq_counts.get(c, 0), c),
-        )
-        batch_list = bg_list_sorted[: max(1, len(bg_list_sorted) // 2)]
+        bg_groups = [g for g in cores if set(g).issubset(bg_set)]
+        if len(bg_groups) >= 2:
+            bg_groups_sorted = sorted(
+                bg_groups,
+                key=lambda g: (
+                    sum(crit_irq_counts.get(c, 0) for c in g),
+                    sum(irq_counts.get(c, 0) for c in g),
+                    g[0],
+                ),
+            )
+            n_batch_groups = max(1, len(bg_groups_sorted) // 2)
+            batch_groups = bg_groups_sorted[:n_batch_groups]
+            batch_list = []
+            for g in batch_groups:
+                if len(g) >= 2:
+                    # Pick only the single lowest-IRQ SMT sibling, leaving the IRQ sibling free
+                    quiet_sib = min(g, key=lambda c: (irq_counts.get(c, 0), c))
+                    batch_list.append(quiet_sib)
+                else:
+                    batch_list.append(g[0])
+        else:
+            bg_list_sorted = sorted(
+                bg_list,
+                key=lambda c: (crit_irq_counts.get(c, 0), irq_counts.get(c, 0), c),
+            )
+            batch_list = bg_list_sorted[: max(1, len(bg_list_sorted) // 2)]
 
+    serialized_domains = [
+        {"id": d["id"], "cpulist": d["cpulist"], "l3_kb": d["l3_kb"], "phys_cores": len(d["cores"])}
+        for d in active_domains
+    ]
     return {
         "render_core": str(render_group[0]),
         "wine_core": str(wine_group[0]),
@@ -343,6 +549,12 @@ def detect_cpu_layout(
             f"core{g[0]}({','.join(map(str, g))})": sum(irq_counts.get(c, 0) for c in g)
             for g in cores
         },
+        "l3_domains": serialized_domains,
+        "game_ccd_id": game_domain["id"] if game_domain else None,
+        "game_ccd_cpus": game_domain["cpulist"] if game_domain else _format_cpulist(all_sorted),
+        "game_ccd_l3_kb": game_domain["l3_kb"] if game_domain else 0,
+        "secondary_ccd_cpus": _format_cpulist(secondary_cpus_list),
+        "topology_mode": "multi_ccd" if multi_ccd else ("single_ccd" if active_domains else "flat"),
     }
 
 
@@ -469,12 +681,21 @@ def write_runtime_state(
             "bg_cpus": layout["bg_cpus"],
             "batch_cpus": layout["batch_cpus"],
             "all_cpus": layout["all_cpus"],
+            "topology_mode": layout.get("topology_mode", "flat"),
+            "game_ccd_id": layout.get("game_ccd_id"),
+            "game_ccd_cpus": layout.get("game_ccd_cpus", ""),
+            "game_ccd_l3_kb": layout.get("game_ccd_l3_kb", 0),
+            "secondary_ccd_cpus": layout.get("secondary_ccd_cpus", ""),
+            "l3_domains": layout.get("l3_domains", []),
         },
     }
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = state_file.parent / f".{state_file.name}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, state_file)
     except OSError:
         pass
@@ -767,22 +988,269 @@ def clean_quakelive_repconfigs() -> None:
             pass
 
 
-def main() -> None:
+def _policy_name(pol: int | None) -> str:
+    if pol is None:
+        return "?"
+    base = pol & ~SCHED_RESET_ON_FORK
+    mapping = {
+        SCHED_OTHER: "OTHER",
+        SCHED_BATCH: "BATCH",
+        SCHED_IDLE: "IDLE",
+        getattr(os, "SCHED_FIFO", 1): "FIFO",
+        getattr(os, "SCHED_RR", 2): "RR",
+    }
+    return mapping.get(base, str(base))
+
+
+def _read_live_proc_sched(pid: int) -> tuple[set[int] | None, int | None, int | None, int]:
+    """Read live (affinity_set, policy, nice, thread_count) for a PID without mutating it."""
+    aff = None
+    pol = None
+    nice_v = None
+    try:
+        aff = set(os.sched_getaffinity(pid))
+    except OSError:
+        pass
+    try:
+        pol = os.sched_getscheduler(pid)
+    except OSError:
+        pass
+    try:
+        nice_v = os.getpriority(os.PRIO_PROCESS, pid)
+    except OSError:
+        pass
+    tids = _list_tids(pid)
+    return aff, pol, nice_v, len(tids)
+
+
+def build_status_report(
+    game_comm: str,
+    layout: dict,
+    state_file: Path,
+    bg_regex: re.Pattern[str] | None,
+    batch_regex: re.Pattern[str] | None,
+    agent_runner_regex: re.Pattern[str] | None,
+    compositor_comms: set[str],
+    procs: dict[int, ProcInfo] | None = None,
+    children_map: dict[int, list[int]] | None = None,
+    sched_reader=_read_live_proc_sched,
+) -> dict:
+    """
+    Build a read-only live core-affinity table and CCD/L3 topology report for `--status`.
+    """
+    if procs is None or children_map is None:
+        procs, children_map = scan_processes()
+
+    daemon_state = None
+    if state_file.is_file():
+        try:
+            daemon_state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            daemon_state = None
+
+    game_pid = find_pid_by_comm(game_comm, procs)
+    ws_pid = find_pid_by_comm("wineserver", procs)
+    active = game_pid is not None
+
+    if active:
+        tiers = classify_processes(
+            procs=procs,
+            children_map=children_map,
+            game_pid=game_pid,
+            ws_pid=ws_pid,
+            compositor_comms=compositor_comms,
+            bg_regex=bg_regex,
+            batch_regex=batch_regex,
+            agent_runner_regex=agent_runner_regex,
+        )
+    else:
+        tiers = classify_processes(
+            procs=procs,
+            children_map=children_map,
+            game_pid=-1,
+            ws_pid=None,
+            compositor_comms=compositor_comms,
+            bg_regex=bg_regex,
+            batch_regex=batch_regex,
+            agent_runner_regex=agent_runner_regex,
+        )
+
+    expected_masks = {
+        "game": layout["render_core"] if active else layout["all_cpus"],
+        "wineserver": layout["wine_core"] if active else layout["all_cpus"],
+        "compositor": layout["bg_cpus"] if active else layout["all_cpus"],
+        "audio": layout["bg_cpus"] if active else layout["all_cpus"],
+        "batch": layout["batch_cpus"] if active else layout["all_cpus"],
+        "bg": layout["bg_cpus"] if active else layout["all_cpus"],
+    }
+
+    rows: list[dict] = []
+
+    def _add_row(tier: str, pid: int) -> None:
+        info = procs.get(pid)
+        if info is None:
+            return
+        aff, pol, nice_v, n_threads = sched_reader(pid)
+        exp_spec = expected_masks[tier]
+        exp_set = set(_expand_cpulist(exp_spec)) if exp_spec else set()
+        aff_str = _format_cpulist(aff) if aff is not None else "?"
+        if aff is None:
+            status_str = "UNREADABLE"
+        elif active:
+            if aff == exp_set:
+                status_str = "PINNED" if tier in ("game", "wineserver") else "FENCED"
+            else:
+                status_str = "DRIFT"
+        else:
+            status_str = "IDLE" if aff == exp_set else "RESTRICTED"
+        rows.append({
+            "tier": tier,
+            "pid": pid,
+            "comm": info.comm,
+            "threads": n_threads,
+            "affinity": aff_str,
+            "expected": exp_spec,
+            "policy": _policy_name(pol),
+            "nice": nice_v,
+            "status": status_str,
+        })
+
+    if game_pid is not None:
+        _add_row("game", game_pid)
+    if ws_pid is not None:
+        _add_row("wineserver", ws_pid)
+    for tier_name in ("compositor", "audio", "batch", "bg"):
+        for pid in sorted(tiers[tier_name]):
+            _add_row(tier_name, pid)
+
+    daemon_fresh = False
+    if isinstance(daemon_state, dict) and daemon_state.get("updated_at") is not None:
+        try:
+            upd_ts = float(daemon_state["updated_at"])
+            if math.isfinite(upd_ts):
+                daemon_fresh = (time.time() - upd_ts) <= 10.0
+        except (ValueError, TypeError):
+            daemon_fresh = False
+
+    return {
+        "tool": "wine-core-fencer",
+        "version": VERSION,
+        "timestamp": time.time(),
+        "active": active,
+        "game_comm": game_comm,
+        "game_pid": game_pid,
+        "wineserver_pid": ws_pid,
+        "state_file": str(state_file),
+        "daemon_state_fresh": daemon_fresh,
+        "daemon_state": daemon_state,
+        "layout": layout,
+        "summary": {
+            "total_tracked": len(rows),
+            "pinned": sum(1 for r in rows if r["status"] == "PINNED"),
+            "fenced": sum(1 for r in rows if r["status"] == "FENCED"),
+            "drift": sum(1 for r in rows if r["status"] == "DRIFT"),
+            "restricted_while_idle": sum(1 for r in rows if r["status"] == "RESTRICTED"),
+        },
+        "processes": rows,
+    }
+
+
+def format_status_table(report: dict) -> str:
+    """Format a human-readable live core-affinity table and CCD/L3 topology summary."""
+    lay = report["layout"]
+    lines = [
+        f"Wine Core Fencer v{report['version']} — {'ACTIVE MATCH' if report['active'] else 'IDLE'} "
+        f"(game={report['game_comm']}, pid={report['game_pid'] or 'none'}, "
+        f"daemon={'ONLINE' if report['daemon_state_fresh'] else 'OFFLINE/STALE'})",
+        f"  Topology   : {lay.get('topology_mode', 'flat')} | "
+        f"Game CCD={lay.get('game_ccd_cpus') or lay['all_cpus']} "
+        f"({lay.get('game_ccd_l3_kb', 0) // 1024} MB L3)"
+        + (f" | Secondary CCD={lay.get('secondary_ccd_cpus')}" if lay.get("secondary_ccd_cpus") else ""),
+        f"  Masks      : render={lay['render_core']} | wine={lay['wine_core']} | "
+        f"workers={lay['worker_cores']} | bg={lay['bg_cpus']} | batch={lay['batch_cpus']} | all={lay['all_cpus']}",
+    ]
+    if lay.get("l3_domains"):
+        dom_desc = ", ".join(
+            f"CCD{d['id']}[{d['cpulist']} {d['l3_kb'] // 1024}MB]" for d in lay["l3_domains"]
+        )
+        lines.append(f"  L3 Domains : {dom_desc}")
+
+    rows = report.get("processes") or []
+    if not rows:
+        lines.append("  (No matching game, compositor, audio, batch, or background processes detected)")
+        return "\n".join(lines)
+
+    lines.append("")
+    lines.append(
+        f"{'TIER':10s} {'PID':>7s} {'COMM':16s} {'THR':>4s} {'AFFINITY':18s} {'EXPECTED':18s} {'POL':6s} {'NI':>3s} {'STATUS'}"
+    )
+    lines.append("-" * 96)
+    for r in rows:
+        ni_s = str(r["nice"]) if r["nice"] is not None else "?"
+        lines.append(
+            f"{r['tier']:10s} {r['pid']:7d} {r['comm'][:16]:16s} {r['threads']:4d} "
+            f"{r['affinity'][:18]:18s} {r['expected'][:18]:18s} {r['policy'][:6]:6s} {ni_s:>3s} {r['status']}"
+        )
+    return "\n".join(lines)
+
+
+def _finite_positive_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected number, got {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"Value must be finite and > 0, got {raw!r}")
+    return val
+
+
+def _make_cpulist_validator(valid_cpus: set[int]):
+    def _validate(raw: str) -> str:
+        try:
+            cpus = _expand_cpulist(raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"Invalid CPU list {raw!r}: {exc}") from exc
+        if not cpus or any(c < 0 for c in cpus):
+            raise argparse.ArgumentTypeError(f"CPU list must contain non-negative CPU IDs, got {raw!r}")
+        if valid_cpus:
+            invalid = sorted(set(cpus) - valid_cpus)
+            if invalid:
+                raise argparse.ArgumentTypeError(
+                    f"CPU(s) {invalid} in {raw!r} are outside available host CPUs ({_format_cpulist(sorted(valid_cpus))})"
+                )
+        return raw
+
+    return _validate
+
+
+def _valid_regex_arg(raw: str) -> str:
+    if not raw:
+        return raw
+    try:
+        re.compile(raw, re.IGNORECASE)
+    except re.error as exc:
+        raise argparse.ArgumentTypeError(f"Invalid regex pattern {raw!r}: {exc}") from exc
+    return raw
+
+
+def main(argv: list[str] | None = None) -> None:
     default_layout = detect_cpu_layout()
+    valid_cpulist = _make_cpulist_validator(set(_expand_cpulist(default_layout["all_cpus"])))
     parser = argparse.ArgumentParser(
-        description="CPU core-pinning, compositor protection, and SCHED_IDLE batch/agent fencer for Wine/Proton games."
+        description="CPU core-pinning, CCD/L3 topology fencing, compositor protection, and SCHED_IDLE batch/agent fencer for Wine/Proton games."
     )
     parser.add_argument("--version", action="version", version=f"wine-core-fencer {VERSION}")
     parser.add_argument("--game-comm", default="quakelive_steam", help="Process comm name to pin (default: quakelive_steam)")
-    parser.add_argument("--render-core", default=default_layout["render_core"], help="CPU core for game main thread")
-    parser.add_argument("--wine-core", default=default_layout["wine_core"], help="CPU core for wineserver")
-    parser.add_argument("--worker-cores", default=default_layout["worker_cores"], help="CPU list for secondary game threads")
-    parser.add_argument("--bg-cpus", default=default_layout["bg_cpus"], help="CPU list for fenced background processes")
-    parser.add_argument("--batch-cpus", default=default_layout["batch_cpus"], help="CPU list for quarantined SCHED_IDLE batch/agent jobs")
-    parser.add_argument("--bg-pattern", default=DEFAULT_BG_PATTERN, help="Regex matching interactive background processes")
-    parser.add_argument("--batch-pattern", default=DEFAULT_BATCH_PATTERN, help="Regex matching heavy batch/compute processes")
+    parser.add_argument("--render-core", type=valid_cpulist, default=default_layout["render_core"], help="CPU core for game main thread")
+    parser.add_argument("--wine-core", type=valid_cpulist, default=default_layout["wine_core"], help="CPU core for wineserver")
+    parser.add_argument("--worker-cores", type=valid_cpulist, default=default_layout["worker_cores"], help="CPU list for secondary game threads")
+    parser.add_argument("--bg-cpus", type=valid_cpulist, default=default_layout["bg_cpus"], help="CPU list for fenced background processes")
+    parser.add_argument("--batch-cpus", type=valid_cpulist, default=default_layout["batch_cpus"], help="CPU list for quarantined SCHED_IDLE batch/agent jobs")
+    parser.add_argument("--bg-pattern", type=_valid_regex_arg, default=DEFAULT_BG_PATTERN, help="Regex matching interactive background processes")
+    parser.add_argument("--batch-pattern", type=_valid_regex_arg, default=DEFAULT_BATCH_PATTERN, help="Regex matching heavy batch/compute processes")
     parser.add_argument(
         "--agent-runner-pattern",
+        type=_valid_regex_arg,
         default=DEFAULT_AGENT_RUNNER_PATTERN,
         help="Regex matching AI/CLI agent runners whose entire descendant tree is quarantined during matches",
     )
@@ -792,16 +1260,19 @@ def main() -> None:
         help="Comma-separated display compositor comm names boosted to --nice during matches",
     )
     parser.add_argument("--nice", type=int, default=-10, help="Renice priority for game/wineserver/compositor when permitted (default: -10)")
-    parser.add_argument("--poll-interval", type=float, default=0.5, help="Active-game poll interval in seconds (default: 0.5)")
-    parser.add_argument("--idle-interval", type=float, default=1.5, help="Idle poll interval in seconds (default: 1.5)")
+    parser.add_argument("--poll-interval", type=_finite_positive_float, default=0.5, help="Active-game poll interval in seconds (default: 0.5)")
+    parser.add_argument("--idle-interval", type=_finite_positive_float, default=1.5, help="Idle poll interval in seconds (default: 1.5)")
     parser.add_argument("--state-file", default=str(default_state_file_path()), help="Runtime JSON state file path")
     parser.add_argument("--no-governor", action="store_true", help="Do not switch cpufreq governor to performance")
     parser.add_argument("--clean-ql-cfg", action="store_true", help="Reset intrusive repconfig.cfg cvars when Quake Live is idle")
-    parser.add_argument("--print-layout", action="store_true", help="Print computed CPU topology layout and exit")
+    parser.add_argument("--print-layout", action="store_true", help="Print computed CPU & CCD/L3 topology layout and exit")
+    parser.add_argument("--status", action="store_true", help="Display live core-affinity table and CCD/L3 topology without modifying processes")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output for --status or --print-layout")
     parser.add_argument("--once", action="store_true", help="Run a single evaluation pass and exit")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     layout = {
+        **default_layout,
         "render_core": args.render_core,
         "wine_core": args.wine_core,
         "worker_cores": args.worker_cores,
@@ -810,7 +1281,10 @@ def main() -> None:
         "all_cpus": default_layout["all_cpus"],
     }
     if args.print_layout:
-        print(f"Detected/Active CPU layout: {layout}", flush=True)
+        if args.as_json:
+            print(json.dumps(layout, indent=2), flush=True)
+        else:
+            print(f"Detected/Active CPU layout: {layout}", flush=True)
         return
 
     bg_regex = re.compile(args.bg_pattern, re.IGNORECASE) if args.bg_pattern else None
@@ -818,6 +1292,23 @@ def main() -> None:
     agent_runner_regex = re.compile(args.agent_runner_pattern, re.IGNORECASE) if args.agent_runner_pattern else None
     compositor_comms = {c.strip() for c in args.compositor_comms.split(",") if c.strip()}
     state_file = Path(args.state_file)
+
+    if args.status:
+        report = build_status_report(
+            game_comm=args.game_comm,
+            layout=layout,
+            state_file=state_file,
+            bg_regex=bg_regex,
+            batch_regex=batch_regex,
+            agent_runner_regex=agent_runner_regex,
+            compositor_comms=compositor_comms,
+        )
+        if args.as_json:
+            print(json.dumps(report, indent=2), flush=True)
+        else:
+            print(format_status_table(report), flush=True)
+        return
+
     state = FencerState()
 
     print(

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FFmpeg / FFprobe Mid-Match Guard Wrapper (part of Wine Core Fencer v1.5.0).
+FFmpeg / FFprobe Mid-Match Guard Wrapper (part of Wine Core Fencer v1.6.0).
 
 Install via symlinks in ~/.local/bin/ffmpeg and ~/.local/bin/ffprobe (ahead of
 /usr/bin in PATH).
@@ -27,11 +27,15 @@ from __future__ import annotations
 import ctypes
 import fcntl
 import json
+import math
 import os
 import platform
+import re
 import sys
 import time
 from pathlib import Path
+
+VERSION = "1.6.0"
 
 SCHED_IDLE = getattr(os, "SCHED_IDLE", 5)
 SYS_IOPRIO_SET_X86_64 = 251
@@ -112,7 +116,69 @@ def _scan_proc_for_games(games: tuple[str, ...]) -> bool:
     return False
 
 
-def _fallback_batch_cpus() -> set[int]:
+def _parse_cache_size_kb(spec: str) -> int:
+    s = spec.strip().upper()
+    m = re.match(r"^(\d+)\s*(G|M|K|B)?(?:IB|B)?$", s)
+    if not m:
+        return 0
+    val = int(m.group(1))
+    unit = m.group(2)
+    if unit == "B":
+        return val // 1024
+    if unit == "G":
+        return val * 1024 * 1024
+    if unit == "M":
+        return val * 1024
+    return val
+
+
+def detect_secondary_ccd_cpus(sysfs_cpu_root: Path | None = None) -> set[int]:
+    """
+    Detect secondary CCD/L3 cache-complex CPUs from sysfs so standalone ffmpeg-game-guard
+    keeps background transcoding off the primary/V-Cache game CCD even without daemon state.
+    Returns empty set on single-CCD systems.
+    """
+    root = sysfs_cpu_root or Path("/sys/devices/system/cpu")
+    domains: dict[tuple[int, ...], int] = {}
+    if root.is_dir():
+        for cpu_dir in sorted(root.glob("cpu[0-9]*")):
+            cache_dir = cpu_dir / "cache"
+            if not cache_dir.is_dir():
+                continue
+            for idx_dir in sorted(cache_dir.glob("index*")):
+                try:
+                    lvl_file = idx_dir / "level"
+                    if not lvl_file.is_file() or lvl_file.read_text(encoding="utf-8", errors="ignore").strip() != "3":
+                        continue
+                    shared_file = idx_dir / "shared_cpu_list"
+                    if not shared_file.is_file():
+                        continue
+                    cpus = tuple(sorted(parse_cpulist(shared_file.read_text(encoding="utf-8", errors="ignore"))))
+                    if not cpus:
+                        continue
+                    size_file = idx_dir / "size"
+                    l3_kb = _parse_cache_size_kb(size_file.read_text(encoding="utf-8", errors="ignore")) if size_file.is_file() else 0
+                    domains[cpus] = max(domains.get(cpus, 0), l3_kb)
+                except (OSError, ValueError):
+                    continue
+    if len(domains) < 2:
+        return set()
+    # Primary game CCD has the largest L3 cache (tie-break: more CPUs, lowest CPU id)
+    ranked = sorted(domains.items(), key=lambda item: (-item[1], -len(item[0]), item[0][0]))
+    primary_set = set(ranked[0][0])
+    secondary: set[int] = set()
+    for cpus, _ in ranked[1:]:
+        secondary.update(c for c in cpus if c not in primary_set)
+    if len(secondary) >= 4:
+        ordered = sorted(secondary)
+        return set(ordered[: max(2, len(ordered) // 2)])
+    return secondary
+
+
+def _fallback_batch_cpus(sysfs_cpu_root: Path | None = None) -> set[int]:
+    sec_ccd = detect_secondary_ccd_cpus(sysfs_cpu_root=sysfs_cpu_root)
+    if sec_ccd:
+        return sec_ccd
     try:
         avail = sorted(os.sched_getaffinity(0))
     except OSError:
@@ -126,10 +192,12 @@ def detect_game_state(
     state_file: Path | None = None,
     games_env: str | None = None,
     now: float | None = None,
+    sysfs_cpu_root: Path | None = None,
 ) -> tuple[bool, set[int]]:
     """
     Returns (game_active, batch_cpuset).
-    Uses wine-core-fencer.json when fresh and matching watched games, with /proc fallback.
+    Uses wine-core-fencer.json when fresh and matching watched games, with /proc and
+    sysfs secondary-CCD L3 fallback.
     """
     if os.environ.get("WINE_CORE_FENCER_BYPASS") == "1":
         return False, set()
@@ -150,21 +218,24 @@ def detect_game_state(
         layout = data.get("layout") or {}
         if isinstance(layout.get("batch_cpus"), str) and layout["batch_cpus"].strip():
             batch_cpus = parse_cpulist(layout["batch_cpus"])
-        updated_at = float(data.get("updated_at") or 0.0)
+        elif isinstance(layout.get("secondary_ccd_cpus"), str) and layout["secondary_ccd_cpus"].strip():
+            batch_cpus = parse_cpulist(layout["secondary_ccd_cpus"])
+        raw_upd = data.get("updated_at")
+        updated_at = float(raw_upd) if raw_upd is not None else 0.0
         game_comm = str(data.get("game_comm") or "")
-        if (ts_now - updated_at) <= 5.0 and (not raw_games or game_comm in watched_games):
+        if math.isfinite(updated_at) and (ts_now - updated_at) <= 5.0 and (not raw_games or game_comm in watched_games):
             state_active = bool(data.get("active"))
     except (OSError, ValueError, TypeError):
         pass
 
     if os.environ.get("WINE_CORE_FENCER_FORCE_ACTIVE") == "1":
-        return True, (batch_cpus or _fallback_batch_cpus())
+        return True, (batch_cpus or _fallback_batch_cpus(sysfs_cpu_root=sysfs_cpu_root))
 
     if state_active is not None:
-        return state_active, (batch_cpus or _fallback_batch_cpus())
+        return state_active, (batch_cpus or _fallback_batch_cpus(sysfs_cpu_root=sysfs_cpu_root))
 
     active = _scan_proc_for_games(watched_games)
-    return active, (batch_cpus or _fallback_batch_cpus())
+    return active, (batch_cpus or _fallback_batch_cpus(sysfs_cpu_root=sysfs_cpu_root))
 
 
 def is_stream_copy(args: list[str]) -> bool:
